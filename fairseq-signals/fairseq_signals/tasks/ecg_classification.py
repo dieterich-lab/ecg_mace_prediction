@@ -67,10 +67,11 @@ class ECGDiagnosisTask(ECGPretrainingTask):
 
         manifest_path = os.path.join(data_path, "{}.tsv".format(split))
 
-        # Set label_file based on split
+        # Prefer runtime task config so hydra CLI overrides work during eval.
         label_file = None
-        if self.cfg.label_file:
-            label_dir = os.path.dirname(os.path.dirname(self.cfg.label_file))
+        resolved_label_file = task_cfg.get("label_file", self.cfg.label_file)
+        if resolved_label_file:
+            label_dir = os.path.dirname(os.path.dirname(resolved_label_file))
             label_file = os.path.join(label_dir, f"{split}_labels/y.npy")
 
         # Explicit confirmation of resolved dataset components
