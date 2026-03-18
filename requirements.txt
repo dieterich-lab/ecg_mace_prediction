@@ -5,11 +5,15 @@ scikit-learn
 matplotlib
 mlflow
 
-# Deep learning
+# Deep learning (install CUDA-enabled torch separately if needed)
 torch
+
+# Transformers: pin to 4.x for compatibility with local model code
+transformers==4.30.2
 
 # Fairseq signals (local package)
 -e ./fairseq-signals
 
-# Optional: YAML, OmegaConf, etc.
+# Configuration / Hydra
 omegaconf
+hydra-core
