@@ -1,0 +1,15 @@
+# Core scientific and ML packages
+numpy
+pandas
+scikit-learn
+matplotlib
+mlflow
+
+# Deep learning
+torch
+
+# Fairseq signals (local package)
+-e ./fairseq-signals
+
+# Optional: YAML, OmegaConf, etc.
+omegaconf
