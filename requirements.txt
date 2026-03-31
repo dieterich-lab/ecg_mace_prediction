@@ -1,12 +1,13 @@
 # Core scientific and ML packages
-numpy
+numpy==1.26.4
 pandas
 scikit-learn
 matplotlib
 mlflow
 
-# Deep learning (install CUDA-enabled torch separately if needed)
-torch
+# Deep learning (CUDA 11.8-compatible build)
+--extra-index-url https://download.pytorch.org/whl/cu118
+torch==2.1.2+cu118
 
 # Transformers: pin to 4.x for compatibility with local model code
 transformers==4.30.2
