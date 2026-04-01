@@ -182,9 +182,6 @@ def main() -> None:
                         mlflow.log_metric(key, value)
                     else:
                         mlflow.log_metric(key, value, step=step)
-            last_train = train_rows[-1]
-            for key, value in _numeric_metrics("train", last_train).items():
-                mlflow.log_metric(f"last_{key}", value)
 
         if val_rows:
             for row in val_rows:
@@ -206,10 +203,6 @@ def main() -> None:
                     best_auprc = s
                     best_idx = i
 
-            last = val_rows[-1]
-            for key, value in _numeric_metrics("val", last).items():
-                mlflow.log_metric(f"last_{key}", value)
-
             if best_idx is not None:
                 best_row = val_rows[best_idx]
                 best_metrics = _numeric_metrics("val", best_row)
@@ -223,10 +216,6 @@ def main() -> None:
             last = test_rows[-1]
             for key, value in _numeric_metrics("test", last).items():
                 mlflow.log_metric(key, value)
-
-            # Also write last_test_* summary aliases for consistent compare views.
-            for key, value in _numeric_metrics("test", last).items():
-                mlflow.log_metric(f"last_{key}", value)
 
         # Always log the raw run log as artifact for auditability.
         mlflow.log_artifact(str(args.log_file), artifact_path="logs")
