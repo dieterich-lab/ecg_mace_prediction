@@ -199,7 +199,7 @@ class ECGPretrainingConfig(Dataclass):
             "help": "3kg model arguments used to perturb data samples"
         }
     )
-    criterion_name: Optional[str] = II("criterion._name")
+    criterion_name: Optional[str] = field(default=None)
 
 @register_task("ecg_pretraining", dataclass = ECGPretrainingConfig)
 class ECGPretrainingTask(Task):
@@ -218,6 +218,28 @@ class ECGPretrainingTask(Task):
         Args:
             cfg (ECGPretrainingConfig): configuration of this task
         """
+
+        # Resolve criterion_name safely so missing/scalar criterion configs don't break II resolution
+        if getattr(cfg, "criterion_name", None) is None:
+            try:
+                # Try to read criterion._name via OmegaConf if available
+                val = None
+                try:
+                    val = OmegaConf.select(cfg, "criterion._name")
+                except Exception:
+                    val = None
+
+                if val is None:
+                    crit = getattr(cfg, "criterion", None)
+                    if isinstance(crit, str):
+                        val = crit
+                    else:
+                        val = getattr(crit, "_name", None)
+
+                if val is not None:
+                    cfg.criterion_name = val
+            except Exception:
+                pass
 
         return cls(cfg)
     

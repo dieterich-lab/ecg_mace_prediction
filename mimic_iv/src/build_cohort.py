@@ -63,7 +63,17 @@ def extract_mace_labels(icds, death_status):
     print("Aggregating to admission level...")
 
     # Group by admission and take the maximum (boolean OR) of our flags
-    admission_labels = df.groupby(['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime']).agg(
+    # admission_labels = df.groupby(['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime']).agg(
+    #     has_ami=('is_ami', 'max'),
+    #     has_stroke=('is_stroke', 'max'),
+    #     has_cv_death=('is_cv_death', 'max')
+    # ).reset_index()
+
+    # REVISED LOGIC: Group ONLY by identity, aggregate the timestamps using 'first'
+    admission_labels = df.groupby(['subject_id', 'hadm_id']).agg(
+        admittime=('admittime', 'first'),
+        dischtime=('dischtime', 'first'),
+        deathtime=('deathtime', 'first'),
         has_ami=('is_ami', 'max'),
         has_stroke=('is_stroke', 'max'),
         has_cv_death=('is_cv_death', 'max')
@@ -111,4 +121,6 @@ if __name__ == "__main__":
 
     icds_path = 'hosp/diagnoses_icd.csv'
     death_status_path = 'hosp/admissions.csv'  
+    print('test')
+    exit()
     extract_mace_labels(icds_path, death_status_path)

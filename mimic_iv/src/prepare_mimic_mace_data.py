@@ -168,6 +168,86 @@ def create_split_artifacts(
     }
 
 
+def _build_subject_level_splits(
+    labeled_records: pd.DataFrame,
+    random_state: int,
+    split_trials: int,
+) -> Tuple[pd.Series, pd.Series, pd.Series, Dict]:
+    """Build subject-level splits and pick the seed with closest ECG-level prevalence across splits."""
+    unique_subjects = (
+        labeled_records.groupby("subject_id", as_index=False)["mace"].max().rename(columns={"mace": "subject_mace"})
+    )
+    subject_indices = np.arange(len(unique_subjects))
+    subject_labels = unique_subjects["subject_mace"].values
+    target_ratio = float(labeled_records["mace"].mean())
+
+    best = None
+    split_trials = max(1, int(split_trials))
+
+    for offset in range(split_trials):
+        seed = int(random_state + offset)
+        try:
+            train_subj_idx, temp_subj_idx = train_test_split(
+                subject_indices,
+                test_size=0.3,
+                random_state=seed,
+                stratify=subject_labels,
+            )
+            val_subj_idx, test_subj_idx = train_test_split(
+                temp_subj_idx,
+                test_size=0.5,
+                random_state=seed,
+                stratify=subject_labels[temp_subj_idx],
+            )
+        except ValueError:
+            continue
+
+        train_subjects = unique_subjects.iloc[train_subj_idx]["subject_id"]
+        val_subjects = unique_subjects.iloc[val_subj_idx]["subject_id"]
+        test_subjects = unique_subjects.iloc[test_subj_idx]["subject_id"]
+
+        split_frames = {
+            "train": labeled_records[labeled_records["subject_id"].isin(train_subjects)],
+            "val": labeled_records[labeled_records["subject_id"].isin(val_subjects)],
+            "test": labeled_records[labeled_records["subject_id"].isin(test_subjects)],
+        }
+
+        split_ratios = {k: float(v["mace"].mean()) if len(v) else 0.0 for k, v in split_frames.items()}
+        max_abs_dev = max(abs(r - target_ratio) for r in split_ratios.values())
+        spread = max(split_ratios.values()) - min(split_ratios.values())
+
+        candidate = {
+            "seed": seed,
+            "train_subjects": train_subjects,
+            "val_subjects": val_subjects,
+            "test_subjects": test_subjects,
+            "split_ratios": split_ratios,
+            "target_ratio": target_ratio,
+            "max_abs_dev": float(max_abs_dev),
+            "ratio_spread": float(spread),
+        }
+
+        if best is None:
+            best = candidate
+        else:
+            if (candidate["max_abs_dev"], candidate["ratio_spread"]) < (best["max_abs_dev"], best["ratio_spread"]):
+                best = candidate
+
+    if best is None:
+        raise RuntimeError("Could not build stratified subject-level split. Check class counts per subject.")
+
+    diagnostics = {
+        "selected_seed": best["seed"],
+        "target_ecg_positive_ratio": best["target_ratio"],
+        "split_ecg_positive_ratios": best["split_ratios"],
+        "max_abs_deviation_from_target": best["max_abs_dev"],
+        "ratio_spread": best["ratio_spread"],
+        "trials_attempted": split_trials,
+    }
+
+    return best["train_subjects"], best["val_subjects"], best["test_subjects"], diagnostics
+
+
 def prepare_mimic_mace_data(
     cohort_csv: str,
     record_list_csv: str,
@@ -177,6 +257,10 @@ def prepare_mimic_mace_data(
     duration: int,
     random_state: int,
     max_records: int,
+    split_trials: int,
+    prediction_window_days: float = 365.0,
+    exclude_hours_around_mace: float = 24.0,
+    death_component: str = "cv",
 ) -> Dict:
     """Main entry point for preparing labeled MIMIC ECG data."""
     os.makedirs(output_dir, exist_ok=True)
@@ -206,14 +290,20 @@ def prepare_mimic_mace_data(
     cohort_df["dischtime"] = pd.to_datetime(cohort_df["dischtime"], errors="coerce")
     cohort_df["deathtime"] = pd.to_datetime(cohort_df["deathtime"], errors="coerce")
 
+    death_component = str(death_component).strip().lower()
+    if death_component not in {"cv", "all_cause"}:
+        raise ValueError("death_component must be one of: cv, all_cause")
+
     def get_subject_events(df):
         events = []
         for _, row in df.iterrows():
             mace_types = set(str(row["mace_type"]).split("|"))
 
             # Add one event per MACE type so multi-type admissions preserve all anchors.
-            if "CV_Death" in mace_types:
+            if death_component == "cv" and "CV_Death" in mace_types:
                 # CV_Death must use deathtime only (no fallback).
+                events.append((row["deathtime"], row["admittime"], row["dischtime"]))
+            if death_component == "all_cause" and "AllCause_Death" in mace_types:
                 events.append((row["deathtime"], row["admittime"], row["dischtime"]))
             if "AMI" in mace_types or "Stroke" in mace_types:
                 events.append((row["admittime"], row["admittime"], row["dischtime"]))
@@ -234,6 +324,9 @@ def prepare_mimic_mace_data(
     records_df["study_id"] = records_df["study_id"].astype(int)
     records_df["ecg_time"] = pd.to_datetime(records_df["ecg_time"], errors="coerce")
 
+    exclusion_window_seconds = max(0.0, float(exclude_hours_around_mace)) * 3600.0
+    prediction_window_days = float(prediction_window_days)
+
     def label_record(row):
         sid = row["subject_id"]
         ecg_t = row["ecg_time"]
@@ -241,29 +334,39 @@ def prepare_mimic_mace_data(
             return 0
 
         events = subject_event_map.get(sid, [])
-        for event_time, start, end in events:
-            if pd.isna(start):
-                continue
-
-            # 1. ECG during admission (In-Hospital / Current Diagnosis)
-            # Use end time if valid, else assume single-day event
-            if pd.notna(end):
-                if start <= ecg_t <= end:
-                    return 1
-            elif start.date() == ecg_t.date():
-                return 1
-
-            # 2. Future Prediction (within 365 days)
-            # Event anchor is deathtime for CV_Death and admission start for other MACE types.
+        event_deltas_days = []
+        for event_time, _, _ in events:
             if pd.isna(event_time):
                 continue
-            days_diff = (event_time - ecg_t).total_seconds() / 86400.0
-            if 0 < days_diff <= 365:
-                return 1
+            event_deltas_days.append((event_time - ecg_t).total_seconds() / 86400.0)
+
+        if not event_deltas_days:
+            return 0
+
+        future_deltas_days = [d for d in event_deltas_days if d >= 0]
+        if not future_deltas_days:
+            # No future MACE anchor for this ECG: past-event sample is excluded.
+            return -1
+
+        days_to_mace = min(future_deltas_days)
+        if days_to_mace * 86400.0 < exclusion_window_seconds:
+            # Blind spot before event (e.g., 24h) is excluded.
+            return -1
+
+        if days_to_mace <= prediction_window_days:
+            return 1
 
         return 0
 
     records_df["mace"] = records_df.apply(label_record, axis=1)
+    excluded_records = int((records_df["mace"] == -1).sum())
+    if excluded_records > 0:
+        print(
+            f"Excluded {excluded_records} ECG records within {exclude_hours_around_mace:g}h "
+            "before a MACE anchor"
+        )
+    records_df = records_df[records_df["mace"] != -1].copy()
+    records_df["mace"] = records_df["mace"].astype(int)
     
     # Keep only records belonging to cohort subjects (Positive or Negative history)
     labeled_records = records_df[records_df["subject_id"].isin(cohort_df["subject_id"])].copy()
@@ -280,27 +383,19 @@ def prepare_mimic_mace_data(
     print(f"Unique subjects matched: {labeled_records['subject_id'].nunique()}")
     print(f"Positive ECG records: {int(labeled_records['mace'].sum())}")
 
-    # Split by subject_id to prevent data leakage
-    unique_subjects = labeled_records[["subject_id", "mace"]].drop_duplicates()
-    subject_indices = np.arange(len(unique_subjects))
-    subject_labels = unique_subjects["mace"].values
-
-    train_subj_idx, temp_subj_idx = train_test_split(
-        subject_indices,
-        test_size=0.3,
+    train_subjects, val_subjects, test_subjects, split_diagnostics = _build_subject_level_splits(
+        labeled_records=labeled_records,
         random_state=random_state,
-        stratify=subject_labels,
-    )
-    val_subj_idx, test_subj_idx = train_test_split(
-        temp_subj_idx,
-        test_size=0.5,
-        random_state=random_state,
-        stratify=subject_labels[temp_subj_idx],
+        split_trials=split_trials,
     )
 
-    train_subjects = unique_subjects.iloc[train_subj_idx]["subject_id"]
-    val_subjects = unique_subjects.iloc[val_subj_idx]["subject_id"]
-    test_subjects = unique_subjects.iloc[test_subj_idx]["subject_id"]
+    print("Selected split seed:", split_diagnostics["selected_seed"])
+    print(
+        "ECG positive ratios "
+        f"(train/val/test): {split_diagnostics['split_ecg_positive_ratios']['train']:.4f}/"
+        f"{split_diagnostics['split_ecg_positive_ratios']['val']:.4f}/"
+        f"{split_diagnostics['split_ecg_positive_ratios']['test']:.4f}"
+    )
 
     split_frames = {
         "train": labeled_records[labeled_records["subject_id"].isin(train_subjects)].reset_index(drop=True),
@@ -327,7 +422,18 @@ def prepare_mimic_mace_data(
         "target_sr": target_sr,
         "duration": duration,
         "max_records": max_records,
-        "labeling_note": "Positive if (a) ECG is during a MACE admission, or (b) MACE event anchor is within 365 days after ECG (deathtime only for CV_Death, admittime for other MACE types)",
+        "prediction_window_days": prediction_window_days,
+        "exclude_hours_around_mace": float(exclude_hours_around_mace),
+        "excluded_records_within_window": excluded_records,
+        "death_component": death_component,
+        "split_diagnostics": split_diagnostics,
+        "labeling_note": (
+            "days_to_mace is computed to the nearest future MACE anchor "
+            f"(deathtime for {'CV_Death' if death_component == 'cv' else 'AllCause_Death'}, admittime for AMI/Stroke). "
+            "Labeling: exclude if no future anchor (past-event ECG), "
+            "exclude if within exclusion window before anchor, "
+            f"positive if days_to_mace <= {prediction_window_days:g}, else negative."
+        ),
         "splits": dataset_info,
     }
 
@@ -380,21 +486,91 @@ if __name__ == "__main__":
     parser.add_argument("--duration", type=int, default=5, help="Target ECG duration in seconds")
     parser.add_argument("--random_state", type=int, default=42, help="Random seed for data splitting")
     parser.add_argument(
+        "--split_trials",
+        type=int,
+        default=30,
+        help="Number of random seeds to try when searching for best stratified subject-level split",
+    )
+    parser.add_argument(
         "--max_records",
         type=int,
         default=0,
         help="Optional cap on matched ECG records before split (0 means no cap)",
     )
-
+    parser.add_argument(
+        "--prediction_window_days",
+        type=float,
+        default=365.0,
+        help="Prediction horizon in days (single-run mode)",
+    )
+    parser.add_argument(
+        "--exclude_hours_around_mace",
+        type=float,
+        default=24.0,
+        help="Exclude ECGs within this many hours before nearest future MACE anchor",
+    )
+    parser.add_argument(
+        "--death_component",
+        type=str,
+        choices=["cv", "all_cause"],
+        default="cv",
+        help="Death component to use for death anchors",
+    )
+    parser.add_argument(
+        "--horizons_days",
+        type=str,
+        default="",
+        help="Optional comma-separated horizons (e.g. 30,90,365). If set, runs all horizons.",
+    )
     args = parser.parse_args()
 
-    prepare_mimic_mace_data(
-        cohort_csv=args.cohort_csv,
-        record_list_csv=args.record_list_csv,
-        files_root=args.files_root,
-        output_dir=args.output_dir,
-        target_sr=args.target_sr,
-        duration=args.duration,
-        random_state=args.random_state,
-        max_records=args.max_records,
-    )
+    horizons = [int(x.strip()) for x in str(args.horizons_days).split(",") if x.strip()]
+
+    if not horizons:
+        prepare_mimic_mace_data(
+            cohort_csv=args.cohort_csv,
+            record_list_csv=args.record_list_csv,
+            files_root=args.files_root,
+            output_dir=args.output_dir,
+            target_sr=args.target_sr,
+            duration=args.duration,
+            random_state=args.random_state,
+            max_records=args.max_records,
+            split_trials=args.split_trials,
+            prediction_window_days=args.prediction_window_days,
+            exclude_hours_around_mace=args.exclude_hours_around_mace,
+            death_component=args.death_component,
+        )
+    else:
+        run_summary = {
+            "horizons_days": horizons,
+            "death_component": args.death_component,
+            "results": {},
+        }
+        os.makedirs(args.output_dir, exist_ok=True)
+        for h in horizons:
+            h_dir = os.path.join(args.output_dir, f"h{h}")
+            summary = prepare_mimic_mace_data(
+                cohort_csv=args.cohort_csv,
+                record_list_csv=args.record_list_csv,
+                files_root=args.files_root,
+                output_dir=h_dir,
+                target_sr=args.target_sr,
+                duration=args.duration,
+                random_state=args.random_state,
+                max_records=args.max_records,
+                split_trials=args.split_trials,
+                prediction_window_days=float(h),
+                exclude_hours_around_mace=args.exclude_hours_around_mace,
+                death_component=args.death_component,
+            )
+            run_summary["results"][str(h)] = {
+                "output_dir": h_dir,
+                "split_diagnostics": summary.get("split_diagnostics", {}),
+                "splits": summary.get("splits", {}),
+            }
+
+        run_summary_file = os.path.join(args.output_dir, "horizons_run_summary.json")
+        with open(run_summary_file, "w") as f:
+            json.dump(run_summary, f, indent=2)
+        print(f"Saved horizons run summary: {run_summary_file}")
