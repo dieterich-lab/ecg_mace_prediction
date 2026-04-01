@@ -10,6 +10,7 @@ hosp/
 outputs/
 logs/
 mimic_iv/files/
+archives/
 
 # SLURM
 slurm_scripts/

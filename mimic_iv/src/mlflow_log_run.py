@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Log a single run directly to MLflow from a run log file.
+"""Log a run to MLflow from fairseq/fairseq-signals log output.
 
-This enables MLflow-only tracking without intermediate CSV/leaderboard parsing.
+This parser is intentionally simple and generic:
+- Reads JSON payloads from [<tag>][INFO] log lines.
+- Canonicalizes tags to train/val/test.
+- Logs numeric metrics with stable metric key names.
 """
 
 from __future__ import annotations
@@ -14,9 +17,11 @@ from typing import Any
 
 import mlflow
 
-VAL_PATTERN = re.compile(r"\[val\]\[INFO\]\s*-\s*(\{.*?\})", re.DOTALL)
-TEST_PATTERN = re.compile(r"\[test\]\[INFO\]\s*-\s*(\{.*?\})", re.DOTALL)
-TRAIN_PATTERN = re.compile(r"\[train\]\[INFO\]\s*-\s*(\{.*?\})", re.DOTALL)
+INFO_JSON_PATTERN = re.compile(r"\[([^\]]+)\]\[INFO\]\s*-\s*(\{.*?\})(?=\n|$)", re.DOTALL)
+PIPE_TEST_PATTERN = re.compile(r"\[test\]\[INFO\]\s*-\s*valid on 'test' subset\s*\|\s*(.+)")
+
+CONTROL_KEYS = {"epoch", "update", "num_updates"}
+CANONICAL_PREFIXES = ("train_", "val_", "test_")
 
 
 def _parse_kv(items: list[str]) -> dict[str, str]:
@@ -38,14 +43,79 @@ def _as_float(v: Any) -> float | None:
         return None
 
 
-def _load_json_blobs(pattern: re.Pattern[str], text: str) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for blob in pattern.findall(text):
+def _as_int(v: Any) -> int | None:
+    f = _as_float(v)
+    if f is None:
+        return None
+    return int(f)
+
+
+def _canonical_split(tag: str) -> str | None:
+    t = tag.strip().lower()
+    if "train" in t:
+        return "train"
+    if "val" in t or "valid" in t:
+        return "val"
+    if "test" in t:
+        return "test"
+    return None
+
+
+def _load_split_rows(text: str) -> dict[str, list[dict[str, Any]]]:
+    rows: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    for tag, blob in INFO_JSON_PATTERN.findall(text):
+        split = _canonical_split(tag)
+        if split is None:
+            continue
         try:
-            rows.append(json.loads(blob))
+            rows[split].append(json.loads(blob))
         except json.JSONDecodeError:
             continue
     return rows
+
+
+def _load_pipe_test_rows(text: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for body in PIPE_TEST_PATTERN.findall(text):
+        row: dict[str, Any] = {}
+        for part in body.split("|"):
+            token = part.strip()
+            if not token or " " not in token:
+                continue
+            key, value = token.split(None, 1)
+            row[f"test_{key.strip()}"] = value.strip()
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _normalize_metric_key(split: str, key: str) -> str | None:
+    k = key.strip()
+    if not k or k.startswith("_") or k in CONTROL_KEYS:
+        return None
+    if k.startswith(CANONICAL_PREFIXES):
+        return k
+    return f"{split}_{k}"
+
+
+def _numeric_metrics(split: str, row: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, value in row.items():
+        metric_key = _normalize_metric_key(split, key)
+        if metric_key is None:
+            continue
+        v = _as_float(value)
+        if v is not None:
+            out[metric_key] = v
+    return out
+
+
+def _step_from_row(row: dict[str, Any]) -> int | None:
+    for key in ("epoch", "num_updates", "update"):
+        step = _as_int(row.get(key))
+        if step is not None:
+            return step
+    return None
 
 
 def run_exists(experiment_id: str, run_name: str) -> bool:
@@ -60,8 +130,8 @@ def main() -> None:
     parser.add_argument("--family", default="other")
     parser.add_argument("--log-file", required=True, type=Path)
     parser.add_argument("--checkpoint", default="")
-    parser.add_argument("--tracking-uri", default="file:///prj/acribis/ecg_mace/mlruns")
-    parser.add_argument("--experiment-name", default="ecg_mace")
+    parser.add_argument("--tracking-uri", default="file:///prj/acribis/ecg_mace_prediction/mlruns")
+    parser.add_argument("--experiment-name", default="ecg_mace_prediction")
     parser.add_argument("--param", action="append", default=[], help="key=value")
     parser.add_argument("--tag", action="append", default=[], help="key=value")
     parser.add_argument("--skip-if-exists", action="store_true")
@@ -71,9 +141,14 @@ def main() -> None:
         raise FileNotFoundError(f"log file not found: {args.log_file}")
 
     text = args.log_file.read_text(encoding="utf-8", errors="ignore")
-    val_rows = _load_json_blobs(VAL_PATTERN, text)
-    test_rows = _load_json_blobs(TEST_PATTERN, text)
-    train_rows = _load_json_blobs(TRAIN_PATTERN, text)
+    split_rows = _load_split_rows(text)
+    train_rows = split_rows["train"]
+    val_rows = split_rows["val"]
+    test_rows = split_rows["test"]
+
+    # Backward-compat: very old pipe-style test lines.
+    if not test_rows:
+        test_rows = _load_pipe_test_rows(text)
 
     mlflow.set_tracking_uri(args.tracking_uri)
     mlflow.set_experiment(args.experiment_name)
@@ -100,16 +175,31 @@ def main() -> None:
             mlflow.log_param(k, v)
 
         if train_rows:
+            for row in train_rows:
+                step = _step_from_row(row)
+                for key, value in _numeric_metrics("train", row).items():
+                    if step is None:
+                        mlflow.log_metric(key, value)
+                    else:
+                        mlflow.log_metric(key, value, step=step)
             last_train = train_rows[-1]
-            tr_loss = _as_float(last_train.get("train_loss"))
-            if tr_loss is not None:
-                mlflow.log_metric("last_train_loss", tr_loss)
+            for key, value in _numeric_metrics("train", last_train).items():
+                mlflow.log_metric(f"last_{key}", value)
 
         if val_rows:
+            for row in val_rows:
+                step = _step_from_row(row)
+                for key, value in _numeric_metrics("val", row).items():
+                    if step is None:
+                        mlflow.log_metric(key, value)
+                    else:
+                        mlflow.log_metric(key, value, step=step)
+
             best_idx = None
             best_auprc = None
             for i, row in enumerate(val_rows):
-                s = _as_float(row.get("val_auprc"))
+                val_metrics = _numeric_metrics("val", row)
+                s = val_metrics.get("val_auprc")
                 if s is None:
                     continue
                 if best_auprc is None or s > best_auprc:
@@ -117,26 +207,26 @@ def main() -> None:
                     best_idx = i
 
             last = val_rows[-1]
-            for key in ["val_auprc", "val_auroc", "val_loss", "val_f1", "val_precision", "val_recall"]:
-                v = _as_float(last.get(key))
-                if v is not None:
-                    mlflow.log_metric(f"last_{key}", v)
+            for key, value in _numeric_metrics("val", last).items():
+                mlflow.log_metric(f"last_{key}", value)
 
             if best_idx is not None:
-                best = val_rows[best_idx]
-                v = _as_float(best.get("val_auprc"))
-                if v is not None:
-                    mlflow.log_metric("best_val_auprc", v)
-                ep = _as_float(best.get("epoch"))
-                if ep is not None:
-                    mlflow.log_metric("best_val_epoch", ep)
+                best_row = val_rows[best_idx]
+                best_metrics = _numeric_metrics("val", best_row)
+                if "val_auprc" in best_metrics:
+                    mlflow.log_metric("best_val_auprc", best_metrics["val_auprc"])
+                best_step = _step_from_row(best_row)
+                if best_step is not None:
+                    mlflow.log_metric("best_val_epoch", float(best_step))
 
         if test_rows:
             last = test_rows[-1]
-            for key in ["test_auprc", "test_auroc", "test_loss", "test_f1", "test_precision", "test_recall"]:
-                v = _as_float(last.get(key))
-                if v is not None:
-                    mlflow.log_metric(key, v)
+            for key, value in _numeric_metrics("test", last).items():
+                mlflow.log_metric(key, value)
+
+            # Also write last_test_* summary aliases for consistent compare views.
+            for key, value in _numeric_metrics("test", last).items():
+                mlflow.log_metric(f"last_{key}", value)
 
         # Always log the raw run log as artifact for auditability.
         mlflow.log_artifact(str(args.log_file), artifact_path="logs")
