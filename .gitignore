@@ -4,13 +4,16 @@ venv/
 env/
 
 # Data and large outputs
-configs/
+configs/mimic/
+!configs/
+!configs/mimic/example_mace_365_allcause.yaml
 data/
 hosp/
 outputs/
 logs/
 mimic_iv/files/
 archives/
+.history/
 
 # SLURM
 slurm_scripts/

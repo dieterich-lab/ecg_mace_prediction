@@ -1,18 +1,39 @@
-# MACE Prediction Using ECG-FM Foundation Model
+# ECG MACE Prediction
 
-This project aims to predict Major Adverse Cardiovascular Events (MACE) from ECG data using machine learning and deep learning techniques. It leverages MIMIC-IV data and includes data preparation, model training, evaluation, and experiment tracking.
+This repository contains a full pipeline to prepare ECG datasets from MIMIC-IV, fine-tune fairseq-signals models, run evaluations, and track experiments with MLflow.
 
+The repository supports two cohort variants:
+- CV-death MACE
+- All-cause-death MACE
 
+## What Is Included In This Repository
 
-**Project layout (important folders & files):**
-- `mimic_iv/` — data prep, cohort building, evaluation and MLflow logging (scripts such as `build_cohort.py`, `prepare_mimic_mace_data.py`, `tune_threshold_refined.py`, `mlflow_log_run.py`).
-- `fairseq-signals/` — local editable package with model training & inference utilities.
+Code and configs that are available in GitHub:
+- Data preparation and cohort scripts in mimic_iv/src
+- Training and validation code in fairseq-signals
+- Model configs in configs/mimic
+- Dependency file requirements.txt
 
-Note: large data directories (e.g., processed ECG arrays) and runtime outputs are intentionally excluded from version control — see `.gitignore`.
+Not included in GitHub:
+- Raw MIMIC data
+- Preprocessed ECG arrays and generated manifests
+- Checkpoints, run outputs, and large artifacts
 
-## Quick setup
+## Repository Layout
 
-1. Create a virtual environment and install dependencies:
+- mimic_iv/src
+	- build_cohort.py (CV-death cohort)
+	- build_cohort_allcause.py (all-cause cohort)
+	- prepare_mimic_mace_data.py (generic prep; supports dynamic horizons)
+	- prepare_mimic_mace_data_allcause.py (all-cause wrapper; supports dynamic horizons)
+	- generate_train_stats.py (mean/std generation)
+	- mlflow_log_run.py (post-run MLflow logging)
+- configs/mimic
+	- Base and tuned training configs for CV and all-cause runs
+- fairseq-signals
+	- Local editable training/inference package
+
+## Environment Setup
 
 ```bash
 python -m venv .venv
@@ -21,42 +42,91 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-2. If you plan to develop inside `fairseq-signals` install it in editable mode (already in `requirements.txt` as a local editable):
-
-```bash
-pip install -e ./fairseq-signals
-```
-
-3. (Optional) Start MLflow UI to track runs locally:
+Optional MLflow UI:
 
 ```bash
 mlflow ui --port 5000
-# then open http://localhost:5000
 ```
 
-## Typical workflow
+## Data Preparation
 
-1. Build cohort labels from MIMIC:
+Use one of the two prep entry points below.
+
+### 1) CV-death pipeline
+
+Single horizon:
 
 ```bash
-python mimic_iv/build_cohort.py
+python mimic_iv/src/prepare_mimic_mace_data.py \
+	--cohort_csv <path_to_cv_cohort_csv> \
+	--record_list_csv <path_to_record_list.csv> \
+	--files_root <path_to_wfdb_files_root> \
+	--output_dir <output_dir> \
+	--prediction_window_days 365 \
+	--death_component cv
 ```
 
-2. Prepare features / fairseq inputs (example):
+Multiple horizons in one run:
 
 ```bash
-python mimic_iv/prepare_mimic_mace_data.py
+python mimic_iv/src/prepare_mimic_mace_data.py \
+	--cohort_csv <path_to_cv_cohort_csv> \
+	--record_list_csv <path_to_record_list.csv> \
+	--files_root <path_to_wfdb_files_root> \
+	--output_dir <output_root> \
+	--horizons_days 30,90,365,730,1095 \
+	--death_component cv
 ```
 
-3. Train or fine-tune the model (uses `fairseq-signals` utilities). Example (adapt paths/args):
+### 2) All-cause pipeline
+
+Single or multiple horizons:
 
 ```bash
-# example, replace with actual training command from your experiments
-python -m fairseq_cli.train --config-dir configs/mimic --config-name train
+python mimic_iv/src/prepare_mimic_mace_data_allcause.py \
+	--output_root <output_root> \
+	--horizons_days 30,90,365,730,1095
 ```
 
-4. Tune thresholds and evaluate:
+Notes:
+- The all-cause wrapper can build cohort on the fly if cohort_csv is not provided.
+- To disable pre-event exclusion, set exclude_hours_around_mace to 0.
+
+## Example Config
+
+An example config used for 365-day all-cause training is available at:
+- configs/mimic/example_mace_365_allcause.yaml
+
+Use it with a training launcher by setting:
 
 ```bash
-python mimic_iv/tune_threshold_refined.py
+CONFIG_NAME=example_mace_365_allcause
+```
+
+## Simple SLURM Examples
+
+### 1) Finetuning Job
+
+```bash
+
+python -u fairseq-signals/fairseq_cli/hydra_train.py \
+	--config-dir configs/mimic \
+	--config-name example_mace_365_allcause
+```
+
+### 2) Inference/Evaluation Job
+
+```bash
+
+python fairseq-signals/fairseq_cli/hydra_validate.py \
+	--config-dir configs/mimic \
+	--config-name example_mace_365_allcause \
+	common_eval.path=<CHECKPOINT_BEST_PT> \
+	dataset.valid_subset=test \
+	common_eval.results_path=<PROJECT_ROOT>/outputs/test_eval/example \
+	common_eval.extract='[output,target]' \
+	task.data=<DATA_ROOT_365D> \
+	task.label_file=<DATA_ROOT_365D>/test_labels/y.npy \
+	task.mean_path=<DATA_ROOT_365D>/train_stats/mean.txt \
+	task.std_path=<DATA_ROOT_365D>/train_stats/std.txt
 ```
