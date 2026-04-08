@@ -114,8 +114,8 @@ criterion:
   auc_average: macro
   per_log_keys: ["auc"]
   report_cinc_score: false
-  weights_file: <DATA_ROOT_365D>/train_labels/pos_weight.txt
-  pos_weight: null
+  weights_file: ???
+  pos_weight: [<POS_WEIGHT_VALUE>]
 lr_scheduler:
   _name: tri_stage
   warmup_steps: 150
