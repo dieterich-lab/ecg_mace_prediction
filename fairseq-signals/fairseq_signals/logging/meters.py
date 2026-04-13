@@ -180,10 +180,10 @@ class AUCMeter(Meter):
             res = np.mean(res)
 
         else:
-            try:
-                res =  roc_auc_score(y_true=y_true, y_score=y_score, average='micro')
-            except ValueError:
+            if len(np.unique(y_true)) < 2:
                 res = float("nan")
+            else:
+                res = roc_auc_score(y_true=y_true, y_score=y_score, average='micro')
         
         return res
     
@@ -206,7 +206,10 @@ class AUCMeter(Meter):
                 res.append(average_precision_score(y_true=y_true_per_class[c], y_score=y_score_per_class[c]))
             res = np.mean(res)
         else:
-            res =  average_precision_score(y_true=y_true, y_score=y_score, average='micro')
+            if len(np.unique(y_true)) < 2:
+                res = float("nan")
+            else:
+                res = average_precision_score(y_true=y_true, y_score=y_score, average='micro')
 
         return res
 
