@@ -3,25 +3,47 @@
 venv/
 env/
 
-# Data and large outputs
-configs/mimic/
-!configs/
-!configs/mimic/example_mace_365_allcause.yaml
+# --- Data, PHI and large artifacts (never commit) ---
 data/
 hosp/
+archives/
+embeddings/
+mimic_iv/files/
+ukbb/
+
+# --- Outputs & checkpoints (regenerated, never commit) ---
 outputs/
 logs/
-mimic_iv/files/
-archives/
-.history/
+checkpoints/
+ckpts/
+mlruns/
 
-# SLURM
+# --- SLURM launchers & logs (not committed by policy) ---
 slurm_scripts/
 slurm_outputs/
 
-# Checkpoints
-checkpoints/
-ckpts/
+# HEEDB: commit only heedb_v5/src/ (source code). Everything else is data/artifacts.
+heedb_v5/data/
+heedb_v5/files/
+heedb_v5/checkpoints/
+heedb_v5/outputs/
+heedb_v5/logs/
+heedb_v5/slurm_scripts/
+heedb_v5/slurm_outputs/
+
+# --- Configs: source-only policy ---
+# Commit only the single example config; all other config dirs stay local.
+configs/mimic/
+!configs/
+!configs/mimic/example_mace_365_allcause.yaml
+configs/heedb/
+configs/ukbb/
+configs/mace_365_allcause_tabular_fusion.yaml
+
+# --- Misc generated files ---
+/*.png
+group_meeting_ppt_files/
+.history/
 
 # Python artifacts
 __pycache__/
@@ -29,12 +51,6 @@ __pycache__/
 *.pyo
 *.pyd
 
-# MLflow
-mlruns/
-
 # OS
 .DS_Store
 Thumbs.db
-
-# Unused folders
-ukbb/
