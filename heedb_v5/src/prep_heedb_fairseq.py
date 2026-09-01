@@ -8,10 +8,11 @@ Steps
 -----
   1. Patient-level stratified 70 / 15 / 15 train / val / test split.
   2. Per-ECG: load raw waveform with wfdb.rdsamp(), clean, reorder leads,
-     resample to 500 Hz, crop/pad to 5 s (2500 samples), Z-score per lead.
+     resample to 500 Hz, crop/pad to 5 s (2500 samples); optionally Z-score
+     per lead (disable with --no-zscore for MIMIC-style runtime normalization).
   3. Save each processed ECG as a (12, 2500) float32 .npy tensor.
   4. Write fairseq-signals manifest (.tsv), labels (y.npy, label_def.csv,
-     pos_weight.txt), and global train stats (mean.txt / std.txt).
+     pos_weight.txt), and per-lead train stats (mean.txt / std.txt).
 
 Output layout (--out-dir, default heedb_v5/data/heedb_fairseq/)
 ---------------------------------------------------------------
@@ -22,7 +23,7 @@ Output layout (--out-dir, default heedb_v5/data/heedb_fairseq/)
   train_labels/ | val_labels/ | test_labels/
       y.npy  label_def.csv  pos_weight.txt
   train_stats/
-      mean.txt  std.txt          (global mean / std over the processed train set)
+      mean.txt  std.txt          (per-lead mean / std over the processed train set)
   train_metadata.csv | val_metadata.csv | test_metadata.csv
   dataset_summary.json
 
@@ -86,9 +87,9 @@ def _record_stem(hospital_site: str, filename: str) -> str:
 # ────────────────────────────── WAVEFORM PROCESSING ─────────────────────────────
 
 def _process_one(args: tuple) -> dict | None:
-    """Worker: load, clean, resample, Z-score one ECG. Returns result dict or None on failure."""
+    """Worker: load, clean, resample, optionally Z-score one ECG. Returns result dict or None on failure."""
     (row_idx, hospital_site, filename, bdsp_id, acq_time, label,
-     out_dir_str, split, duration_sec) = args
+     out_dir_str, split, duration_sec, normalize) = args
 
     target_samples = int(TARGET_SR * duration_sec)
     manifest_dir = Path(out_dir_str) / f"{split}_manifest"
@@ -129,13 +130,14 @@ def _process_one(args: tuple) -> dict | None:
         elif n < target_samples:
             ecg = np.pad(ecg, ((0, 0), (0, target_samples - n)), constant_values=0.0)
 
-        # ── Z-score per lead (prevent division by zero on flatlines) ────────────
-        for i in range(ecg.shape[0]):
-            std = ecg[i].std()
-            if std > 1e-8:
-                ecg[i] = (ecg[i] - ecg[i].mean()) / std
-            else:
-                ecg[i] = 0.0          # flatline lead → leave as zero
+        # ── Optional: Z-score per lead (prevent division by zero on flatlines) ──
+        if normalize:
+            for i in range(ecg.shape[0]):
+                std = ecg[i].std()
+                if std > 1e-8:
+                    ecg[i] = (ecg[i] - ecg[i].mean()) / std
+                else:
+                    ecg[i] = 0.0          # flatline lead → leave as zero
 
         ecg = ecg.astype(np.float32)
         assert ecg.shape == (12, target_samples), f"Bad shape {ecg.shape}"
@@ -202,6 +204,7 @@ def _process_split(
     n_workers: int,
     duration_sec: float,
     skip_flat_leads: bool = False,
+    normalize: bool = True,
 ) -> dict:
     """Process all ECGs in one split: save .npy files, manifest, labels, metadata."""
     manifest_dir = out_dir / f"{split}_manifest"
@@ -222,7 +225,8 @@ def _process_split(
             row.mace_1yr,
             str(out_dir),
             split,
-            duration_sec, 
+            duration_sec,
+            normalize,
         )
         for i, row in enumerate(df.itertuples(index=False))
     ]
@@ -328,7 +332,12 @@ def _process_split(
 
 
 def _compute_train_stats(out_dir: Path, duration_sec: float) -> None:
-    """Compute global mean and std over all training samples and write train_stats/."""
+    """Compute per-lead mean and std over all training samples and write train_stats/.
+
+    Matches MIMIC's generate_train_stats._compute_stats_from_manifest exactly:
+    per-lead population mean/std over all (sample x time) values, one value per
+    lead (12 lines), consumed by task.normalize via raw_ecg_dataset.py.
+    """
     target_samples = int(TARGET_SR * duration_sec)
     manifest_dir = out_dir / "train_manifest"
     npy_files    = sorted(manifest_dir.glob("*.npy"))
@@ -336,33 +345,43 @@ def _compute_train_stats(out_dir: Path, duration_sec: float) -> None:
         log.warning("No train .npy files found; skipping train_stats.")
         return
 
-    log.info(f"Computing global train stats over {len(npy_files):,} files ...")
-    # Running Welford for numerical stability
-    n = 0
-    mean = np.zeros((12, target_samples), dtype=np.float64)
-    M2   = np.zeros((12, target_samples), dtype=np.float64)
+    log.info(f"Computing per-lead train stats over {len(npy_files):,} files ...")
+    sums    = None
+    sq_sums = None
+    counts  = None
 
     for p in tqdm(npy_files, desc="train stats", unit="ECG"):
         x = np.load(p).astype(np.float64)
-        n += 1
-        delta  = x - mean
-        mean  += delta / n
-        M2    += delta * (x - mean)
+        lead_sums     = x.sum(axis=1)
+        lead_sq_sums  = np.square(x).sum(axis=1)
+        lead_counts   = np.full(x.shape[0], x.shape[1], dtype=np.float64)
 
-    std = np.sqrt(M2 / max(n - 1, 1))
-    global_mean = float(mean.mean())
-    global_std  = float(std.mean())
+        if sums is None:
+            sums    = lead_sums
+            sq_sums = lead_sq_sums
+            counts  = lead_counts
+        else:
+            sums    += lead_sums
+            sq_sums += lead_sq_sums
+            counts  += lead_counts
+
+    mean = sums / counts
+    var  = (sq_sums / counts) - np.square(mean)
+    var  = np.maximum(var, 1e-12)
+    std  = np.sqrt(var)
+    std  = np.maximum(std, 1e-6)
 
     stats_dir = out_dir / "train_stats"
     stats_dir.mkdir(exist_ok=True)
-    (stats_dir / "mean.txt").write_text(str(global_mean))
-    (stats_dir / "std.txt").write_text(str(global_std))
-    log.info(f"Train stats: mean={global_mean:.8f}  std={global_std:.8f}")
+    (stats_dir / "mean.txt").write_text("\n".join(f"{v:.10g}" for v in mean) + "\n")
+    (stats_dir / "std.txt").write_text("\n".join(f"{v:.10g}" for v in std) + "\n")
+    log.info(f"Train stats (per-lead): mean={np.round(mean, 6)}  std={np.round(std, 6)}")
 
 
 # ──────────────────────────────────── MAIN ──────────────────────────────────────
 
-def main(cohort_csv: str, out_dir_str: str, n_workers: int, duration_sec: float = 5.0, test_only: bool = False) -> None:
+def main(cohort_csv: str, out_dir_str: str, n_workers: int, duration_sec: float = 5.0,
+         test_only: bool = False, normalize: bool = True) -> None:
     out_dir = Path(out_dir_str)
     out_dir.mkdir(parents=True, exist_ok=True)
     target_samples = int(TARGET_SR * duration_sec)
@@ -383,7 +402,8 @@ def main(cohort_csv: str, out_dir_str: str, n_workers: int, duration_sec: float 
                  f"{test_df['BDSPPatientID'].nunique():>7,} patients  |  "
                  f"prevalence={100*overall_prev:.2f}%")
 
-        result = _process_split(test_df, "test", out_dir, n_workers, duration_sec)
+        result = _process_split(test_df, "test", out_dir, n_workers, duration_sec,
+                                normalize=normalize)
         summary_parts = [result]
 
     else:
@@ -402,7 +422,8 @@ def main(cohort_csv: str, out_dir_str: str, n_workers: int, duration_sec: float 
         # ── 3 & 4. Process each split ────────────────────────────────────────────────
         summary_parts = []
         for split, sdf in [("train", train_df), ("val", val_df), ("test", test_df)]:
-            result = _process_split(sdf, split, out_dir, n_workers, duration_sec)
+            result = _process_split(sdf, split, out_dir, n_workers, duration_sec,
+                                    normalize=normalize)
             summary_parts.append(result)
 
         # ── 5. Global train stats ───────────────────────────────────────────────────
@@ -415,7 +436,8 @@ def main(cohort_csv: str, out_dir_str: str, n_workers: int, duration_sec: float 
         "target_sr":    TARGET_SR,
         "duration_sec": duration_sec,
         "target_shape": [12, target_samples],
-        "normalization": "per-lead z-score (mean/std of each lead independently)",
+        "normalization": ("per-lead z-score (mean/std of each lead independently)" if normalize
+                          else "none (raw mV; runtime global per-lead stats in train_stats/)"),
         "splits":       summary_parts,
     }
     summary_path = out_dir / "dataset_summary.json"
@@ -475,5 +497,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Put ALL data into test split (no train/val); for external validation datasets",
     )
+    parser.add_argument(
+        "--no-zscore",
+        action="store_true",
+        help="Store raw mV waveforms (no per-lead z-score). Use with task.normalize=true "
+             "and per-lead train_stats/mean.txt+std.txt (MIMIC-style runtime normalization).",
+    )
     args = parser.parse_args()
-    main(args.cohort, args.out_dir, args.workers, duration_sec=args.duration, test_only=args.test_only)
+    main(args.cohort, args.out_dir, args.workers, duration_sec=args.duration,
+         test_only=args.test_only, normalize=not args.no_zscore)

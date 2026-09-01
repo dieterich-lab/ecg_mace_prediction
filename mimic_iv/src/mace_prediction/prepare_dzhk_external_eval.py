@@ -18,13 +18,21 @@ Output (fairseq-signals format, same as MIMIC pipeline)
     metadata.csv             per-sample metadata for downstream analysis
     dataset_summary.json
 
-Labeling rules for 365d horizon
---------------------------------
-Included and labeled 1  : mace_365 == 1
-Included and labeled 0  : mace_365 == 0
-                          OR (mace_event==True AND time_to_event_days > 365)  ← event after window
-Excluded                : mace_365 NaN AND NOT above (censored before 365d or no follow-up)
-                          AND record with negative time_to_event_days (pre-baseline MACE)
+Labeling rules for 365d horizon (select with --labeling, default: strict)
+--------------------------------------------------------------------------
+STRICT (default — reproduces the abstract/published external-validation numbers):
+  label=1  : mace_365 == 1
+  label=0  : mace_365 == 0
+             OR (mace_event==True AND time_to_event_days > 365)   ← event after window
+  excluded : mace_365 NaN and not the above (censored <365d, no MACE)
+             OR negative time_to_event_days (pre-baseline MACE)
+             OR MACE event with unknown/ambiguous timing
+  ⇒ negatives require ≥365d known follow-up (DZHK → N≈995, Heidelberg → N≈2464).
+
+DZHK-STYLE (--labeling dzhk_style):
+  Same as strict except: no MACE event recorded → label 0 regardless of
+  follow-up duration (mirrors MIMIC training-cohort logic; no minimum window).
+  ⇒ DZHK → N≈1651, Heidelberg → N≈3060.
 
 ECG processing
 --------------
@@ -115,20 +123,19 @@ def _read_dicom_ecg(dcm_path: str) -> np.ndarray:
     return raw.astype(np.float32)
 
 
-def _derive_label(row: pd.Series) -> int | None:
-    """Return 0, 1, or None (exclude) for a cohort row.
+def _derive_label_strict(row: pd.Series) -> int | None:
+    """Return 0, 1, or None (exclude) using STRICT labeling.
 
-    Label derivation mirrors the MIMIC ECG-record labeling logic
-    (prepare_mimic_mace_data.py::label_record):
+    Negatives require ≥365 days of known follow-up. This is the rule used for
+    the abstract/published external-validation numbers (DZHK N=995, 47 pos;
+    Heidelberg N=2464, 417 pos):
 
       label=1  : earliest future MACE event within 365 days of the ECG
-      label=0  : no MACE event detected after ECG date, regardless of follow-up
-                 length (matches MIMIC, which does not require a minimum
-                 observation window for negatives)
-               OR: MACE event confirmed to be > 365 days away
-      exclude  : pre-baseline MACE (event before/same-day as ECG) or a MACE
-                 event was detected but its timing is unknown / ambiguous
-                 (cannot confirm it is outside the 365-day window)
+      label=0  : MACE event confirmed to be > 365 days away
+                 OR no MACE event AND follow-up known for ≥365 days
+      exclude  : censored before 365 days with no MACE event (ambiguous)
+                 OR pre-baseline MACE (negative time_to_event)
+                 OR MACE event with unknown/ambiguous timing
     """
     # Exclude pre-baseline MACE (negative time_to_event)
     tte = row.get("time_to_event_days")
@@ -148,16 +155,56 @@ def _derive_label(row: pd.Series) -> int | None:
         # Event detected but timing is unknown/ambiguous → cannot assign label
         return None
 
-    # No MACE event detected at all → label=0, matching MIMIC's approach of
-    # treating all non-positive subjects as negatives without a minimum
-    # follow-up requirement.
+    # No MACE event and no definitive mace_365 → censored before 365d → exclude.
+    return None
+
+
+def _derive_label_dzhk_style(row: pd.Series) -> int | None:
+    """Return 0, 1, or None (exclude) using DZHK-style labeling.
+
+    Identical to strict except that a subject with no recorded MACE event is
+    labeled 0 regardless of observed follow-up duration (mirrors the MIMIC
+    training-cohort logic, which requires no minimum observation window).
+    """
+    # Exclude pre-baseline MACE (negative time_to_event)
+    tte = row.get("time_to_event_days")
+    if pd.notna(tte) and float(tte) < 0:
+        return None
+
+    mace_365 = row.get("mace_365")
+    if pd.notna(mace_365):
+        return int(mace_365)
+
+    # mace_365 is NaN — try to recover a definitive label.
+    mace_event = bool(row.get("mace_event", False))
+
+    if mace_event:
+        if pd.notna(tte) and float(tte) > 365:
+            return 0  # event confirmed outside the window → negative
+        # Event detected but timing is unknown/ambiguous → cannot assign label
+        return None
+
+    # No MACE event detected at all → label=0 (no minimum follow-up required).
     return 0
 
 
 def prepare_dzhk_external_eval(
     cohort_csv: str,
     output_dir: str,
+    labeling: str = "strict",
 ) -> None:
+    if labeling == "strict":
+        derive = _derive_label_strict
+    elif labeling == "dzhk_style":
+        derive = _derive_label_dzhk_style
+    else:
+        raise ValueError(f"Unknown labeling rule: {labeling!r} (choose 'strict' or 'dzhk_style')")
+
+    # Normalise to an absolute path so the manifest header in test.tsv is
+    # absolute. fairseq/hydra changes the working directory at runtime, and a
+    # relative manifest path would then fail with FileNotFoundError.
+    output_dir = os.path.abspath(output_dir)
+
     os.makedirs(output_dir, exist_ok=True)
     manifest_dir = os.path.join(output_dir, "test_manifest")
     labels_dir = os.path.join(output_dir, "test_labels")
@@ -177,7 +224,7 @@ def prepare_dzhk_external_eval(
     print(f"  ECG available: {len(eligible)}")
 
     # Derive labels and mark exclusions
-    eligible["_label"] = eligible.apply(_derive_label, axis=1)
+    eligible["_label"] = eligible.apply(derive, axis=1)
     excluded = eligible["_label"].isna()
     print(f"  Excluded (censored / pre-baseline MACE): {excluded.sum()}")
     eligible = eligible[~excluded].copy()
@@ -268,10 +315,13 @@ def prepare_dzhk_external_eval(
         "prediction_window_days": 365,
         "death_component": "all_cause",
         "ecg_format": "DICOM → mV (÷1000) → first 5s → float32 npy",
+        "labeling": labeling,
         "note": (
-            "Labels: mace_365=1 → 1; mace_365=0 → 0; "
-            "mace_event=True AND time_to_event>365 → 0; otherwise excluded. "
-            "Normalization applied at runtime using MIMIC training stats."
+            "Normalization applied at runtime using MIMIC training stats. "
+            "Labeling rule: "
+            + ("strict — negatives require >=365d known follow-up"
+               if labeling == "strict" else
+               "dzhk_style — no minimum follow-up for negatives")
         ),
         "num_samples": int(len(labels_array)),
         "num_positive": n_pos_final,
@@ -294,8 +344,9 @@ def main() -> None:
     parser.add_argument(
         "--cohort_csv",
         type=str,
-        default="/beegfs/homes/shegde/dzhk_acribis/dzhk_mace_cohort.csv",
-        help="Path to DZHK cohort CSV (semicolon-separated)",
+        default="/beegfs/homes/shegde/dzhk_acribis/dzhk_mace_cohort_old.csv",
+        help="Path to DZHK cohort CSV (semicolon-separated). "
+             "The *_old.csv file is the abstract cohort (strict → N=995, 47 pos).",
     )
     parser.add_argument(
         "--output_dir",
@@ -303,10 +354,19 @@ def main() -> None:
         default="/prj/acribis/ecg_mace_prediction/data/dzhk_external_eval",
         help="Output directory for fairseq-signals formatted data",
     )
+    parser.add_argument(
+        "--labeling",
+        type=str,
+        choices=["strict", "dzhk_style"],
+        default="strict",
+        help="Labeling rule: 'strict' (default, reproduces abstract; negatives "
+             "require >=365d follow-up) or 'dzhk_style' (no minimum follow-up).",
+    )
     args = parser.parse_args()
     prepare_dzhk_external_eval(
         cohort_csv=args.cohort_csv,
         output_dir=args.output_dir,
+        labeling=args.labeling,
     )
 
 
