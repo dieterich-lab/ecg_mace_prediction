@@ -100,8 +100,13 @@ LAB_COLS = [
 # troponin_i excluded: itemids 51002/52642 yield 100% missing in MIMIC-IV
 
 ICD_COLS = [
-    "heart_failure", "ckd", "diabetes", "hypertension", "prior_mi", "afib", "stroke"
+    "heart_failure", "ckd", "diabetes", "hypertension", "prior_mi", "afib",
+    "stroke", "hyperlipidemia", "pad",
+    "valvular_heart_disease", "congenital_heart_disease",
+    "abdominal_aortic_aneurysm", "coronary_artery_disease", "cancer",
 ]
+
+ADMISSION_COLS = ["n_admissions_12m", "any_admission_12m", "n_admissions_prior"]
 
 
 def load_metadata(sqsh_root: Path, splits: list[str]) -> pd.DataFrame:
@@ -137,8 +142,11 @@ def build_feature_matrix(
     patients: pd.DataFrame,
     lab_features: pd.DataFrame | None = None,
     icd_features: pd.DataFrame | None = None,
+    admission_features: pd.DataFrame | None = None,
+    exclude_lab_cols: set[str] | None = None,
 ) -> pd.DataFrame:
-    """Merge demographic, lab, and ICD comorbidity features onto the per-embedding rows."""
+    """Merge demographic, lab, ICD, and admission features onto the per-embedding rows."""
+    exclude_lab_cols = exclude_lab_cols or set()
     # Reconstruct the row-order that extract_embeddings.py used: train → val → test
     meta_ordered = pd.concat(
         [metadata[metadata["split"] == s] for s in ["train", "val", "test"]],
@@ -175,6 +183,8 @@ def build_feature_matrix(
     if lab_features is not None:
         # Only include lab columns present in the provided CSV (forward-compatible)
         available_lab_cols = [c for c in LAB_COLS if c in lab_features.columns]
+        # Drop user-excluded labs (e.g. high-missingness BNP/troponin)
+        available_lab_cols = [c for c in available_lab_cols if c not in exclude_lab_cols]
         meta_ordered = meta_ordered.merge(
             lab_features[["sample_id", "split"] + available_lab_cols],
             on=["sample_id", "split"],
@@ -191,6 +201,19 @@ def build_feature_matrix(
             meta_ordered[missing_col] = meta_ordered[col].isna().astype(np.float32)
             lab_missing_cols.append(missing_col)
         feature_cols += available_lab_cols + lab_missing_cols
+
+    # Optionally merge prior-admission features
+    if admission_features is not None:
+        available_adm_cols = [c for c in ADMISSION_COLS if c in admission_features.columns]
+        meta_ordered = meta_ordered.merge(
+            admission_features[["sample_id", "split"] + available_adm_cols],
+            on=["sample_id", "split"],
+            how="left",
+        )
+        for col in available_adm_cols:
+            meta_ordered[col] = meta_ordered[col].fillna(0).astype(np.float32)
+        print(f"[INFO] Admission features merged: {available_adm_cols}")
+        feature_cols += available_adm_cols
 
     # Optionally merge ICD comorbidity flags
     if icd_features is not None:
@@ -334,7 +357,32 @@ def main() -> None:
              "Adds binary comorbidity flags: heart_failure, ckd, diabetes, hypertension, "
              "prior_mi, afib, stroke.",
     )
+    parser.add_argument(
+        "--admission_features_csv",
+        type=Path,
+        default=None,
+        help="(Optional) Path to admission_features.csv produced by "
+             "extract_admission_features.py. Adds prior-admission counts "
+             "(n_admissions_12m, any_admission_12m, n_admissions_prior).",
+    )
+    parser.add_argument(
+        "--tabular_only",
+        action="store_true",
+        help="Train on tabular features ONLY (age + sex + labs + ICDs); drop the "
+             "768 ECG embeddings from the feature matrix.",
+    )
+    parser.add_argument(
+        "--exclude_labs",
+        type=str,
+        default="",
+        help="Comma-separated list of lab names to exclude from the feature matrix "
+             "(e.g. 'ntprobnp,troponin_t' to drop high-missingness labs).",
+    )
     args = parser.parse_args()
+
+    exclude_labs = {x.strip() for x in args.exclude_labs.split(",") if x.strip()}
+    if exclude_labs:
+        print(f"Excluding labs: {sorted(exclude_labs)}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -391,20 +439,32 @@ def main() -> None:
                 pct = 100 * icd_features[col].mean()
                 print(f"    {col:15s}: {pct:.1f}%")
 
+    admission_features = None
+    if args.admission_features_csv is not None:
+        print(f"\nLoading admission features from {args.admission_features_csv} …")
+        admission_features = pd.read_csv(args.admission_features_csv)
+        print(f"  admission_features rows: {len(admission_features):,}")
+        print(f"  Mean per split:")
+        print(admission_features.groupby("split")[ADMISSION_COLS].mean())
+
     # ------------------------------------------------------------------
     # 4. Build unified feature matrix  [ECG_emb(768) | age(1) | sex(1) | labs(5)]
     # ------------------------------------------------------------------
     print("\nBuilding feature matrix …")
     demog = build_feature_matrix(embeddings, splits_arr, metadata, patients,
-                                 lab_features, icd_features)
+                                 lab_features, icd_features, admission_features,
+                                 exclude_lab_cols=exclude_labs)
 
     tab_cols = [c for c in demog.columns if c != "split"]
     tab_data = demog[tab_cols].values.astype(np.float32)
-    X_all = np.concatenate([embeddings, tab_data], axis=1)
+    if args.tabular_only:
+        X_all = tab_data
+    else:
+        X_all = np.concatenate([embeddings, tab_data], axis=1)
     y_all = labels.astype(np.int32)
     split_col = demog["split"].values
 
-    n_ecg = embeddings.shape[1]
+    n_ecg = 0 if args.tabular_only else embeddings.shape[1]
     n_tab = tab_data.shape[1]
     n_lab_cols = len([c for c in tab_cols if c in LAB_COLS])
     n_missing_cols = len([c for c in tab_cols if c.endswith("_missing")])
@@ -414,14 +474,17 @@ def main() -> None:
     if n_icd_cols:     parts.append(f"{n_icd_cols} ICD flags")
     tab_desc = " + ".join(parts)
 
+    if args.tabular_only:
+        print(f"  Feature dim : {X_all.shape[1]}  (TABULAR ONLY: {tab_desc})")
+    else:
+        print(f"  Feature dim : {X_all.shape[1]}  ({n_ecg} ECG + {tab_desc})")
+
     X_train = X_all[split_col == "train"]
     y_train = y_all[split_col == "train"]
     X_val   = X_all[split_col == "val"]
     y_val   = y_all[split_col == "val"]
     X_test  = X_all[split_col == "test"]
     y_test  = y_all[split_col == "test"]
-
-    print(f"  Feature dim : {X_all.shape[1]}  ({n_ecg} ECG + {tab_desc})")
 
     # ------------------------------------------------------------------
     # 5. Train XGBoost
@@ -460,7 +523,10 @@ def main() -> None:
     # Wrap arrays in DataFrames so LightGBM assigns stable feature names
     # (avoids the "fitted with feature names" warning at predict time).
     feature_names = tab_cols  # reuse the list built above
-    full_feature_names = [f"ecg_{i}" for i in range(embeddings.shape[1])] + feature_names
+    if args.tabular_only:
+        full_feature_names = list(feature_names)
+    else:
+        full_feature_names = [f"ecg_{i}" for i in range(embeddings.shape[1])] + list(feature_names)
     df_train = pd.DataFrame(X_train, columns=full_feature_names)
     df_val   = pd.DataFrame(X_val,   columns=full_feature_names)
     df_test  = pd.DataFrame(X_test,  columns=full_feature_names)
@@ -511,7 +577,12 @@ def main() -> None:
 
     results = {
         "feature_dim": int(X_all.shape[1]),
+        "tabular_only": bool(args.tabular_only),
+        "excluded_labs": sorted(exclude_labs),
+        "n_ecg_cols": n_ecg,
+        "n_tab_cols": n_tab,
         "n_lab_cols": n_lab_cols,
+        "n_missing_cols": n_missing_cols,
         "n_icd_cols": n_icd_cols,
         "labs_included": lab_features is not None,
         "icd_included": icd_features is not None,

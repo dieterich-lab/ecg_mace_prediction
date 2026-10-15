@@ -78,11 +78,17 @@ def main():
     joblib.dump(model, fdir / "lgbm_fusion.pkl")
     print(f"Model saved to {fdir / 'lgbm_fusion.pkl'}")
 
-    # ── Feature importance ──────────────────────────────────────────────────
+    # ── Feature importance ────────────────────────────────────────────────
     n_emb = emb_train.shape[1]
     n_tab = tab_train.shape[1]
-    feat_names = [f"emb_{i}" for i in range(n_emb)] + ["age", "sex_male",
-        "heart_failure", "ckd", "diabetes", "hypertension", "prior_mi", "afib", "stroke"]
+    TAB_NAMES = [
+        "age", "sex_male", "heart_failure", "ckd", "diabetes", "hypertension",
+        "prior_mi", "afib", "stroke", "hyperlipidemia", "pad",
+        "valvular_heart_disease", "congenital_heart_disease",
+        "abdominal_aortic_aneurysm", "coronary_artery_disease", "cancer",
+    ]
+    assert n_tab == len(TAB_NAMES), f"tabular width {n_tab} != {len(TAB_NAMES)} names"
+    feat_names = [f"emb_{i}" for i in range(n_emb)] + TAB_NAMES
     importances = model.feature_importances_
     top = np.argsort(importances)[-20:][::-1]
     print("\nTop 20 features:")

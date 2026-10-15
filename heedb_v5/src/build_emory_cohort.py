@@ -66,6 +66,11 @@ OUTPUT_COLS = [
     "SexDSC",
     "hospital_site",
     "mace_1yr",
+    # Days from ECG to the nearest future MACE anchor (min of earliest ICD
+    # event and death date), in days. Required for survival analysis
+    # (C-index / time-dependent AUROC). Capped at 0 for non-events.
+    "Days_to_Event",
+    "Days_Followed",
 ]
 
 # ─────────────────────────────── MACE CLASSIFIERS ───────────────────────────────

@@ -14,6 +14,13 @@ Comorbidities extracted
   prior_mi        ICD-9: 410.*, 412.*  ICD-10: I21.*, I22.*, I25.1*
   afib            ICD-9: 427.3*        ICD-10: I48.*
   stroke          ICD-9: 430.*-438.*   ICD-10: I60.*-I69.*
+  hyperlipidemia  ICD-9: 272.*         ICD-10: E78.*
+  pad             ICD-9: 440.*, 443.*  ICD-10: I70.*, I73.*
+  valvular_heart_disease   ICD-9: 394-398.*, 424.*   ICD-10: I05-I08, I34-I39
+  congenital_heart_disease ICD-9: 745-747.*          ICD-10: Q20-Q26
+  abdominal_aortic_aneurysm ICD-9: 441.*             ICD-10: I71.*
+  coronary_artery_disease  ICD-9: 410-414.*          ICD-10: I20-I25.*
+  cancer                   ICD-9: 140-209.*          ICD-10: C.*
 
 All flags are binary (0/1).  Patients with no prior admission get all zeros.
 
@@ -21,7 +28,7 @@ Output
 ------
   <out_dir>/icd_features.csv
     Columns: sample_id, split, heart_failure, ckd, diabetes, hypertension,
-             prior_mi, afib, stroke
+             prior_mi, afib, stroke, hyperlipidemia, pad
 
 Usage
 -----
@@ -57,6 +64,13 @@ ICD9_PATTERNS: dict[str, list[str]] = {
     "prior_mi":      ["410", "412"],
     "afib":          ["4273"],
     "stroke":        ["430", "431", "432", "433", "434", "435", "436", "437", "438"],
+    "hyperlipidemia": ["272"],
+    "pad":           ["440", "443"],
+    "valvular_heart_disease": ["394", "395", "396", "397", "398", "424"],
+    "congenital_heart_disease": ["745", "746", "747"],
+    "abdominal_aortic_aneurysm": ["441"],
+    "coronary_artery_disease": ["410", "411", "412", "413", "414"],
+    "cancer": [str(i) for i in range(140, 210)],
 }
 
 ICD10_PATTERNS: dict[str, list[str]] = {
@@ -67,6 +81,14 @@ ICD10_PATTERNS: dict[str, list[str]] = {
     "prior_mi":      ["I21", "I22", "I251"],
     "afib":          ["I48"],
     "stroke":        ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
+    "hyperlipidemia": ["E78"],
+    "pad":           ["I70", "I73"],
+    "valvular_heart_disease": ["I05", "I06", "I07", "I08", "I34", "I35",
+                               "I36", "I37", "I38", "I39"],
+    "congenital_heart_disease": ["Q20", "Q21", "Q22", "Q23", "Q24", "Q25", "Q26"],
+    "abdominal_aortic_aneurysm": ["I71"],
+    "coronary_artery_disease": ["I20", "I21", "I22", "I23", "I24", "I25"],
+    "cancer": ["C"],
 }
 
 COMORBIDITIES = list(ICD9_PATTERNS.keys())

@@ -5,16 +5,22 @@ Matches the metadata CSVs produced by prep_heedb_fairseq.py, so feature rows
 align 1:1 with the embeddings extracted by extract_embeddings.py.
 
 Outputs per split:
-  <out_dir>/tabular_{split}.npy  — float32 (N, 9)
+  <out_dir>/tabular_{split}.npy  — float32 (N, 16)
 
-Features (9 columns):
-  age, sex_male, heart_failure, ckd, diabetes, hypertension, prior_mi, afib, stroke
+Features (16 columns):
+  age, sex_male, heart_failure, ckd, diabetes, hypertension, prior_mi, afib, stroke,
+  hyperlipidemia, pad, valvular_heart_disease, congenital_heart_disease,
+  abdominal_aortic_aneurysm, coronary_artery_disease, cancer
+
+The 14 ICD flags mirror MIMIC's canonical definitions in
+  mimic_iv/src/mace_prediction/extract_icd_features.py
+so that HEEDB fusion is 768 + 16 = 784, head-to-head with MIMIC (784).
 
 Usage:
   python heedb_v5/src/build_tabular_features.py \
     --data-dir  heedb_v5/data/heedb_fairseq \
     --cohort    heedb_v5/files/heedb_clean_cohort.csv \
-    --out-dir   heedb_v5/outputs/fusion_v5 \
+    --out-dir   heedb_v5/outputs/fusion_v5_tab16 \
     --splits    train val test
 """
 
@@ -27,24 +33,39 @@ import pandas as pd
 
 HEEDB_ROOT = Path("/prj/acribis/heedb_v5.0/ECG")
 
+# NOTE: keys must be identical and in the same order in both dicts.
 ICD9_PATTERNS = {
     "heart_failure": ["428"],
-    "ckd":           ["585"],
-    "diabetes":      ["250"],
-    "hypertension":  ["401", "402", "403", "404", "405"],
-    "prior_mi":      ["410", "412"],
-    "afib":          ["4273"],
-    "stroke":        ["430", "431", "432", "433", "434", "435", "436", "437", "438"],
+    "ckd": ["585"],
+    "diabetes": ["250"],
+    "hypertension": ["401", "402", "403", "404", "405"],
+    "prior_mi": ["410", "412"],
+    "afib": ["4273"],
+    "stroke": ["430", "431", "432", "433", "434", "435", "436", "437", "438"],
+    "hyperlipidemia": ["272"],
+    "pad": ["440", "443"],
+    "valvular_heart_disease": ["394", "395", "396", "397", "398", "424"],
+    "congenital_heart_disease": ["745", "746", "747"],
+    "abdominal_aortic_aneurysm": ["441"],
+    "coronary_artery_disease": ["410", "411", "412", "413", "414"],
+    "cancer": [str(i) for i in range(140, 210)],
 }
 
 ICD10_PATTERNS = {
     "heart_failure": ["I50"],
-    "ckd":           ["N18"],
-    "diabetes":      ["E10", "E11", "E13"],
-    "hypertension":  ["I10", "I11", "I12", "I13", "I15"],
-    "prior_mi":      ["I21", "I22", "I251"],
-    "afib":          ["I48"],
-    "stroke":        ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
+    "ckd": ["N18"],
+    "diabetes": ["E10", "E11", "E13"],
+    "hypertension": ["I10", "I11", "I12", "I13", "I15"],
+    "prior_mi": ["I21", "I22", "I251"],
+    "afib": ["I48"],
+    "stroke": ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
+    "hyperlipidemia": ["E78"],
+    "pad": ["I70", "I73"],
+    "valvular_heart_disease": ["I05", "I06", "I07", "I08", "I34", "I35", "I36", "I37", "I38", "I39"],
+    "congenital_heart_disease": ["Q20", "Q21", "Q22", "Q23", "Q24", "Q25", "Q26"],
+    "abdominal_aortic_aneurysm": ["I71"],
+    "coronary_artery_disease": ["I20", "I21", "I22", "I23", "I24", "I25"],
+    "cancer": ["C"],
 }
 
 FEATURE_NAMES = ["age", "sex_male"] + list(ICD9_PATTERNS.keys())

@@ -72,6 +72,20 @@ LAB_ITEMS: dict[str, int | list[int]] = {
     "troponin_t": 51003,
 }
 
+# Physiological plausibility bounds [lo, hi] (inclusive). Values outside are
+# treated as measurement errors and set to NaN (missing). Standard MIMIC ranges.
+LAB_RANGES: dict[str, tuple[float, float]] = {
+    "creatinine": (0.1, 20.0),
+    "hemoglobin": (2.0, 25.0),
+    "wbc":        (0.1, 200.0),
+    "potassium":  (1.0, 9.0),
+    "glucose":    (10.0, 800.0),
+    "sodium":     (90.0, 180.0),
+    "ntprobnp":   (0.0, 200000.0),
+    "troponin_i": (0.0, 100000.0),
+    "troponin_t": (0.0, 100000.0),
+}
+
 LOOKBACK_HOURS = 72
 CHUNK_SIZE = 2_000_000  # rows per chunk when streaming labevents
 
@@ -223,6 +237,12 @@ def find_closest_lab_before_ecg(
         on=["subject_id", "ecg_time"],
         how="left",
     )["valuenum"].rename(lab_name)
+
+    # Physiological plausibility: convert impossible values to NaN (missing)
+    rng = LAB_RANGES.get(lab_name)
+    if rng is not None:
+        lo, hi = rng
+        result = result.where((result >= lo) & (result <= hi))
 
     return result
 

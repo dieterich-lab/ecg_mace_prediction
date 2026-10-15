@@ -284,7 +284,7 @@ def _check_no_flat_leads(args: tuple[int, Path]) -> tuple[int, bool]:
 
 # ──────────────────────────────────── MAIN ──────────────────────────────────────
 
-def main(out_path: str, n_workers: int) -> None:
+def main(out_path: str, n_workers: int, n_patients: int | None = None) -> None:
 
     # ── Step 1: Load and merge metadata ─────────────────────────────────────────
     meta = pd.concat(
@@ -299,7 +299,15 @@ def main(out_path: str, n_workers: int) -> None:
     # ── Step 2: Sample 200,000 unique patients ───────────────────────────────────
     rng = np.random.default_rng(RANDOM_SEED)
     all_patients = meta["BDSPPatientID"].unique()
-    n_sample = min(N_PATIENTS, len(all_patients))
+    # `n_patients=None` reproduces the published cohort exactly (N_PATIENTS,
+    # seed 42). Pass -1 (or 0) to take the entire MGH pool instead.
+    if n_patients is None:
+        target = N_PATIENTS
+    elif n_patients <= 0:
+        target = len(all_patients)   # -1/0 => whole cohort
+    else:
+        target = n_patients
+    n_sample = min(target, len(all_patients))
     sampled_patients = set(
         rng.choice(all_patients, size=n_sample, replace=False).tolist()
     )
@@ -498,5 +506,15 @@ if __name__ == "__main__":
         default=32,
         help="Number of parallel workers for WFDB 12-lead check (default: 32)",
     )
+    parser.add_argument(
+        "--n_patients",
+        type=int,
+        default=None,
+        help=(
+            "Number of unique patients to sample. Default (unset) = N_PATIENTS "
+            "(200000, seed 42) i.e. the published cohort. Pass -1 for the "
+            "entire pool."
+        ),
+    )
     args = parser.parse_args()
-    main(args.out, args.workers)
+    main(args.out, args.workers, args.n_patients)
