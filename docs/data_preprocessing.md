@@ -273,7 +273,6 @@ more history — which is exactly the effect the per-sample windows exist to mod
 |---|---|---:|---:|---:|---:|---:|
 | earliest | legacy (`strict`) | 3,060 | 596 | **2,464** | **417** | **16.92 %** |
 | earliest | **HEEDB/Emory** | 3,060 | 906 | 2,154 | 352 | 16.34 % |
-| all | legacy (`strict`) | 23,000 | 6,413 | 16,587 | 2,669 | 16.09 % |
 | **all** | **HEEDB/Emory** | 23,000 | 10,214 | **12,786** | **1,857** | **14.52 %** |
 
 The `earliest` + `strict` row reproducing the published cohort exactly is what makes the
