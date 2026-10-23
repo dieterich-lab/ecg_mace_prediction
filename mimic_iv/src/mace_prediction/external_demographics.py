@@ -24,28 +24,6 @@ def _to_years(days: pd.Series) -> pd.Series:
     return pd.to_numeric(days, errors="coerce") / 365.25
 
 
-def emory_demographics() -> tuple[np.ndarray, np.ndarray, int]:
-    """Emory: row-aligned with the raw eval metadata. The raw prep (--no-zscore,
-    --test-only) had 0 failures, so sample_id == cohort CSV row index (same order).
-    AgeAtAcquisition is in days (MIMIC-IV style); SexDSC is MALE/FEMALE."""
-    cohort = pd.read_csv(
-        ROOT / "heedb_v5" / "files" / "heedb_emory_cohort.csv",
-        usecols=["AgeAtAcquisition", "SexDSC"],
-    )
-    meta = pd.read_csv(
-        ROOT / "data" / "emory_external_eval_raw" / "test_metadata.csv",
-        usecols=["sample_id"],
-    )
-    # sample_id is 'sample_000000' -> integer row index; cohort CSV is in the same order
-    idx = meta["sample_id"].str.extract(r"(\d+)$", expand=False).astype(int).to_numpy()
-    cohort_idx = cohort.iloc[idx]
-    age = _to_years(cohort_idx["AgeAtAcquisition"]).to_numpy(dtype=np.float64)
-    sex = (cohort_idx["SexDSC"].astype(str).str.upper().str.startswith("M")
-           .fillna(False).to_numpy(dtype=np.int8))
-    n_missing = int(np.isnan(age).sum())
-    return age, sex, n_missing
-
-
 def dzhk_demographics() -> tuple[np.ndarray, np.ndarray, int]:
     """DZHK (strict eval used dzhk_mace_cohort_old.csv): join on
     (export_id, studien_id, zentrum_id, baseline_date). Sex = basis_geschlecht
@@ -95,6 +73,35 @@ def heidelberg_demographics() -> tuple[np.ndarray, np.ndarray, int]:
     return (age.to_numpy(dtype=np.float64), sex.fillna(0).to_numpy(dtype=np.int8), n_missing)
 
 
+# ---------------------------------------------------------------------------
+# Emory is joined directly to the raw HEEDB Emory metadata via record_stem /
+# FileName (which is 1:1 and order-preserving), NOT via the cohort CSV — the
+# cohort CSV size differs across build versions (651,460 with / 650,339
+# without the flat-lead check), while the eval predictions are for 651,460.
+# ---------------------------------------------------------------------------
+_EMORY_RAW_META = Path("/prj/acribis/heedb_v5.0/ECG/I0006/metadata/metadata.csv")
+_EMORY_PREFIX = "/prj/acribis/heedb_v5.0/ECG/I0006/"
+
+
+def emory_demographics() -> tuple[np.ndarray, np.ndarray, int]:
+    """Emory: join eval metadata (record_stem) to raw HEEDB Emory metadata
+    (FileName) for AgeAtAcquisition / Sex. Row-aligned with eval logits order;
+    ~99.6% age coverage (matches the original validated coverage)."""
+    raw = pd.read_csv(_EMORY_RAW_META, low_memory=False,
+                      usecols=["FileName", "AgeAtAcquisition", "Sex"])
+    raw = raw.drop_duplicates("FileName").set_index("FileName")
+    meta = pd.read_csv(ROOT / "data" / "emory_external_eval_raw" / "test_metadata.csv",
+                       usecols=["record_stem"])
+    fn = meta["record_stem"].str.replace(_EMORY_PREFIX, "", regex=False)
+    matched = raw.reindex(fn.to_numpy())
+    age = (pd.to_numeric(matched["AgeAtAcquisition"], errors="coerce")
+           .to_numpy(dtype=np.float64) / 365.25)
+    sex = (matched["Sex"].astype(str).str.upper().str.startswith("M")
+           .fillna(False).to_numpy(dtype=np.int8))
+    n_missing = int(np.isnan(age).sum() + matched["Sex"].isna().sum())
+    return age, sex, n_missing
+
+
 _DEMO = {
     "DZHK": dzhk_demographics,
     "Heidelberg": heidelberg_demographics,
@@ -104,3 +111,71 @@ _DEMO = {
 
 def get_demographics(cohort: str) -> tuple[np.ndarray, np.ndarray, int]:
     return _DEMO[cohort]()
+
+
+def emory_time_to_event() -> np.ndarray:
+    """Real days-to-event for the 651,460 Emory eval samples, computed directly
+    from raw metadata + ICD events (same anchor logic as build_emory_cohort.py:
+    mace_anchor = min(earliest ICD event, death date); days = anchor - ECG time).
+    Row-aligned with the eval logits order via record_stem."""
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from heedb_v5.src.build_emory_cohort import load_mace_icd_events
+    raw = pd.read_csv(_EMORY_RAW_META, low_memory=False,
+                      usecols=["BDSPPatientID", "ECGAcquisitionTime", "DateOfDeath"])
+    raw["BDSPPatientID"] = raw["BDSPPatientID"].astype(str).str.split(".").str[0].str.strip()
+    raw["ECGAcquisitionTime"] = pd.to_datetime(raw["ECGAcquisitionTime"], errors="coerce")
+    raw["DateOfDeath"] = pd.to_datetime(raw["DateOfDeath"], errors="coerce")
+
+    death = raw.dropna(subset=["DateOfDeath"]).groupby("BDSPPatientID")["DateOfDeath"].min()
+    icd = load_mace_icd_events(set(raw["BDSPPatientID"].unique()))
+    icd_anchor = (icd.groupby("BDSPPatientID")["recorded_dt"].min()
+                  if len(icd) else pd.Series(dtype="datetime64[ns]"))
+    anchors = pd.DataFrame(index=raw["BDSPPatientID"].unique())
+    anchors["icd"] = icd_anchor
+    anchors["death"] = death
+    anchors["mace_anchor"] = anchors[["icd", "death"]].min(axis=1)
+    anchor_map = anchors["mace_anchor"].to_dict()
+
+    ev = pd.read_csv(ROOT / "data" / "emory_external_eval_raw" / "test_metadata.csv",
+                     usecols=["BDSPPatientID", "ECGAcquisitionTime"])
+    ev["BDSPPatientID"] = ev["BDSPPatientID"].astype(str).str.split(".").str[0].str.strip()
+    ecg = pd.to_datetime(ev["ECGAcquisitionTime"], errors="coerce")
+    tte = np.full(len(ev), 365.0, dtype=np.float64)
+    for i, p in enumerate(ev["BDSPPatientID"].to_numpy()):
+        a = anchor_map.get(p)
+        if pd.notna(a) and pd.notna(ecg.iloc[i]):
+            d = (a - ecg.iloc[i]).total_seconds() / 86_400.0
+            if 0 <= d <= 365.0:
+                tte[i] = d
+    return tte
+
+
+# ---------------------------------------------------------------------------
+# Time-to-event (days) for survival metrics (C-index / time-dependent AUROC).
+# Each returns a float array aligned 1:1 with the cohort's eval logits order.
+# Values are clipped to [0, 365]; the event indicator is the existing y_true.
+# ---------------------------------------------------------------------------
+
+def dzhk_time_to_event() -> np.ndarray:
+    m = pd.read_csv(ROOT / "data" / "dzhk_external_eval" / "metadata.csv",
+                    usecols=["time_to_event_days"])
+    return np.clip(m["time_to_event_days"].fillna(365.0).to_numpy(dtype=np.float64), 0, 365.0)
+
+
+def heidelberg_time_to_event() -> np.ndarray:
+    m = pd.read_csv(ROOT / "data" / "heidelberg_external_eval" / "metadata.csv",
+                    usecols=["time_to_event_days"])
+    return np.clip(m["time_to_event_days"].fillna(365.0).to_numpy(dtype=np.float64), 0, 365.0)
+
+
+_TTE = {
+    "DZHK": dzhk_time_to_event,
+    "Heidelberg": heidelberg_time_to_event,
+    "Emory": emory_time_to_event,
+}
+
+
+def get_time_to_event(cohort: str) -> np.ndarray:
+    return _TTE[cohort]()
