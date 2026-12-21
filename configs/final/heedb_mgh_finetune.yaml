@@ -1,0 +1,246 @@
+# Fine-tuning config of the final HEEDB-MGH ECG-only model (copy of configs/heedb/finetune_heedb_cosine_v5_full12.yaml).
+_name: null
+
+# ============================================================================
+# FULL-COHORT RUN — 12 epochs on 1x H100 NVL (single process)
+# ============================================================================
+# This is a COPY of `finetune_heedb_cosine_v5_rawnorm.yaml`. Every optimisation
+# hyperparameter is byte-identical (lr 1e-5, batch 256, weight_decay 0.05,
+# dropout stack, label_smoothing 0.05, layerdrop 0.05, pos_weight 4.0,
+# cosine schedule).
+#
+# ONLY epoch-count-derived quantities and output paths differ, because the
+# training set is ~8x larger than the published one.
+#
+# SINGLE GPU (not DDP). The published rawnorm run used --gres=gpu:hopper:1, so
+# this matches the reference setup exactly: effective batch == dataset.batch_size
+# == 256. A 2-GPU variant was tried and REVERTED — with sharded data the job is
+# I/O-bound, so a second H100 sat at ~24% power draw (96 W of 400 W) and added
+# only ~1.5x. See the reader notes in raw_ecg_dataset.py (ordered_indices).
+#
+#   max_epoch               30      -> 12
+#   max_update              83520   -> 276256   (12 epochs x 23013 steps + 100)
+#   warmup_updates          2784    -> 23013    (1 full epoch at bs=256)
+#   freeze_finetune_updates 5568    -> 46026    (2 full epochs at bs=256)
+#   patience                5       -> 3
+#   keep_last_epochs        5       -> -1       (retain EVERY epoch checkpoint)
+#
+# Arithmetic (full cohort, measured yield):
+#   full cohort            8,438,735 ECGs  (1,499,141 patients)   [x8.36]
+#   train split (70%)      5,891,214 ECGs
+#   1 GPU x batch 256      -> effective batch 256
+#   steps/epoch            ceil(5,891,214 / 256) = 23,013
+#   12 epochs              23,013 x 12 = 276,156  (+100 margin = 276,256)
+#
+# The +100 margin exists so that `max_epoch: 12` — not `max_update` — is the
+# binding stop criterion: fairseq's batch sampler emits ~1 batch more per epoch
+# than ceil(n/bs) (published set: 2,783 predicted vs 2,784 actually logged).
+#
+# NOTE: `max_update`, `warmup_updates` and `freeze_finetune_updates` are
+# RECOMPUTED at launch from the real dataset_summary.json by
+# run_finetune_heedb_full12_1xh100.sh, so they stay correct even if the final
+# cohort size differs from the arithmetic above.
+#
+# NOTE: `max_epoch: 12` is a CAP, not a guarantee. patience=3 on val AUPRC can
+# stop training earlier — the published v5 rawnorm run (patience=5) stopped at
+# epoch 9 of 30. Reducing to patience=3 makes early stopping trigger sooner.
+#
+# NOTE: checkpoint_last.pt was ALREADY refreshed at the end of every epoch by
+# fairseq (verified: identical byte size to the final checkpoint9.pt).
+# `keep_last_epochs: -1` additionally RETAINS every per-epoch checkpointN.pt
+# instead of only the most recent 5. At ~1.09 GB each, 12 epochs ~= 13 GB.
+#
+# NOTE: this config carries an explicit `distributed_training` block because the
+# parent config (finetune_heedb_cosine_v5_rawnorm.yaml) has none, and Hydra's
+# struct mode rejects `distributed_training.distributed_world_size=...` with
+# ConfigKeyError unless the key already exists. Without this block the launch
+# dies during config composition, before training starts.
+# ============================================================================
+
+common:
+  _name: null
+  no_progress_bar: false
+  log_interval: 50
+  log_format: json
+  log_file: /prj/acribis/ecg_mace_prediction/heedb_v5/logs/finetune_heedb_cosine_v5_full12_1xh100.log
+  seed: 42
+  fp16: false
+  fp16_init_scale: 128
+  reset_logging: false
+
+common_eval:
+  _name: null
+  path: null
+  quiet: false
+  model_overrides: '{}'
+  extract: null
+  results_path: null
+
+dataset:
+  _name: null
+  num_workers: 8
+  skip_invalid_size_inputs_valid_test: false
+  max_tokens: null
+  batch_size: 256
+  required_batch_size_multiple: 8
+  data_buffer_size: 10
+  train_subset: train
+  valid_subset: val
+  validate_interval: 1
+  validate_interval_updates: 0
+  validate_after_updates: 0
+  fixed_validation_seed: null
+  disable_validation: false
+  max_tokens_valid: ${dataset.max_tokens}
+  batch_size_valid: ${dataset.batch_size}
+  max_valid_steps: null
+  curriculum: 0
+  num_shards: 1
+  shard_id: 0
+
+optimization:
+  _name: null
+  max_epoch: 12
+  max_update: 276256    # 12 epochs × 23013 steps + 100 margin (max_epoch binds;
+                        # recomputed at launch from dataset_summary.json)
+  lr:
+  - 1.0e-05              # same as v4; gnorms already controlled
+  stop_time_hours: 0.0
+  clip_norm: 5.0
+  update_freq:
+  - 1
+  stop_min_lr: -1
+
+checkpoint:
+  _name: null
+  save_dir: /prj/acribis/ecg_mace_prediction/heedb_v5/checkpoints/finetune_heedb_cosine_v5_full12_1xh100
+  restore_file: checkpoint_last.pt
+  finetune_from_model: null
+  reset_dataloader: true
+  reset_lr_scheduler: true
+  reset_meters: true
+  reset_optimizer: true
+  optimizer_overrides: '{}'
+  save_interval: 1
+  save_interval_updates: 0      # 0 = save ONLY at epoch end. Deliberately NOT
+                                # >0: fairseq_cli/train.py:356 sets
+                                # do_validate = (not end_of_epoch and do_save),
+                                # so EVERY mid-epoch checkpoint drags a full
+                                # validation pass, and patience counts
+                                # VALIDATION RUNS, not epochs. With 5,000 the
+                                # first full-cohort run ran 30 validations
+                                # (~12 h of 32.7 h wall) and patience=3 expired
+                                # after ~15,000 updates = 0.65 epochs, not 3.
+                                # Epochs are only ~2.2 h here, so epoch-end
+                                # checkpoints are frequent enough on their own.
+  keep_interval_updates: 2      # retain only the last 2 interval checkpoints
+                                # (~2.2 GB). Per-epoch checkpoints are kept
+                                # separately via keep_last_epochs: -1.
+  keep_interval_updates_pattern: -1
+  keep_last_epochs: -1   # keep EVERY epoch checkpoint (was 5); ensures the
+                         # end-of-epoch checkpoint for each epoch is retained
+  keep_best_checkpoints: 3
+  no_save: false
+  no_epoch_checkpoints: false
+  no_last_checkpoints: false
+  no_save_optimizer_state: false
+  best_checkpoint_metric: auprc
+  maximize_best_checkpoint_metric: true
+  patience: 3
+  checkpoint_suffix: ''
+  checkpoint_shard_count: 1
+  load_checkpoint_on_all_dp_ranks: false
+
+distributed_training:
+  _name: null
+  distributed_world_size: 1      # SINGLE GPU — matches the published rawnorm run
+                                  # (--gres=gpu:hopper:1). Effective batch is
+                                  # therefore dataset.batch_size = 256.
+                                  #
+                                  # A 2-GPU (DDP) variant of this run was tried and
+                                  # REVERTED: with sharded data the job is I/O-bound,
+                                  # so the 2nd H100 idled at ~24% power (96 W of
+                                  # 400 W) and delivered only ~1.5x, not 2x.
+                                  #
+                                  # IF YOU EVER RAISE THIS ABOVE 1 you MUST also set
+                                  # find_unused_parameters: true. freeze_finetune_updates
+                                  # leaves the feature extractor without gradients
+                                  # early on, and DDP then aborts with "Expected to
+                                  # have finished reduction in the prior iteration" /
+                                  # "Parameter indices which did not receive grad".
+                                  # Harmless on 1 GPU, which is why the published run
+                                  # never encountered it.
+  distributed_rank: 0
+  distributed_backend: nccl
+  distributed_init_method: null
+  distributed_port: 12355
+  device_id: 0
+  ddp_comm_hook: none
+  bucket_cap_mb: 25
+  fix_batches_to_gpus: false
+  find_unused_parameters: false   # correct for a single process (no DDP)
+  heartbeat_timeout: -1
+  broadcast_buffers: false
+
+model:
+  _name: ecg_transformer_classifier
+  model_path: /prj/acribis/ecg_mace_prediction/ckpts/mimic_iv_ecg_physionet_pretrained.pt
+  num_labels: 1
+  no_pretrained_weights: false
+  dropout: 0.1
+  attention_dropout: 0.15            # 0.1 → 0.15 (stronger attention regularisation)
+  activation_dropout: 0.1
+  encoder_layerdrop: 0.05            # 0.0 → 0.05 (stochastic depth — drop 5% of layers)
+  feature_grad_mult: 0.1
+  freeze_finetune_updates: 46026     # 2 full epochs at bs=256 (23,013 × 2).
+                                     # Reference: the published run used 5,568,
+                                     # which is exactly 2 epochs of its 712,239-
+                                     # sample train split at bs=256. Recomputed
+                                     # at launch from dataset_summary.json.
+  dropout_input: 0.15                # 0.1 → 0.15 (stronger input regularisation)
+  dropout_features: 0.25             # 0.15 → 0.25 (stronger CNN extractor dropout)
+  final_dropout: 0.1                 # 0.0 → 0.1 (dropout before classification head)
+  in_d: 12
+  saliency: false
+
+task:
+  _name: ecg_classification
+  data: /prj/acribis/ecg_mace_prediction/heedb_v5/data/heedb_fairseq_full
+  sample_rate: 500
+  max_sample_size: 2500
+  normalize: true
+  mean_path: /prj/acribis/ecg_mace_prediction/heedb_v5/data/heedb_fairseq_full/train_stats/mean.txt
+  std_path: /prj/acribis/ecg_mace_prediction/heedb_v5/data/heedb_fairseq_full/train_stats/std.txt
+  enable_padding: false
+  enable_padding_leads: false
+  leads_to_load: null
+  label_file: /prj/acribis/ecg_mace_prediction/heedb_v5/data/heedb_fairseq_full/train_labels/y.npy
+  min_sample_size: 16
+  perturbation_mode: [baseline_wander, baseline_shift, emg_noise, random_leads_masking]
+  p: [0.10, 0.10, 0.05, 0.03]
+
+criterion:
+  _name: binary_cross_entropy_with_logits
+  threshold: 0.50
+  report_auc: true
+  auc_average: macro
+  per_log_keys: ["auc"]
+  report_cinc_score: false
+  pos_weight: null           # overridden to [4.0] from slurm script
+  label_smoothing: 0.05      # 0.0 → 0.05 (prevent overconfident predictions)
+
+lr_scheduler:
+  _name: cosine
+  warmup_updates: 23013      # 1 full epoch at bs=256 (was 2784 = 1 ep at bs=256
+                             # on the published 712,239-sample train split).
+                             # Recomputed at launch from dataset_summary.json.
+  warmup_init_lr: 1.0e-07
+  lr:
+  - 1.0e-05                  # must match optimization.lr
+  min_lr: 1.0e-07
+
+optimizer:
+  _name: adam
+  adam_betas: (0.9, 0.999)
+  adam_eps: 1.0e-08
+  weight_decay: 0.05           # 0.01 → 0.05 (stronger L2 regularisation)

@@ -53,7 +53,7 @@ ICD10_PATTERNS = {
     "ckd":           ["N18"],
     "diabetes":      ["E10", "E11", "E13"],
     "hypertension":  ["I10", "I11", "I12", "I13", "I15"],
-    "prior_mi":      ["I21", "I22", "I251"],
+    "prior_mi":      ["I21", "I22", "I252"],
     "afib":          ["I48"],
     "stroke":        ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
     "hyperlipidemia": ["E78"],

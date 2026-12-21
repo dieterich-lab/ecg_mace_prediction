@@ -56,7 +56,7 @@ ICD10_PATTERNS = {
     "ckd": ["N18"],
     "diabetes": ["E10", "E11", "E13"],
     "hypertension": ["I10", "I11", "I12", "I13", "I15"],
-    "prior_mi": ["I21", "I22", "I251"],
+    "prior_mi": ["I21", "I22", "I252"],
     "afib": ["I48"],
     "stroke": ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
     "hyperlipidemia": ["E78"],
@@ -91,36 +91,34 @@ def load_icd(site: str) -> pd.DataFrame:
 
 
 def build_comorbidity_flags(feats: pd.DataFrame, icd: pd.DataFrame) -> pd.DataFrame:
-    """Add 0/1 comorbidity columns to feats based on ICD codes.
-    
-    Temporal leakage prevention: only ICD codes with RECORDED_DT < ECG time.
+    """Add 0/1 comorbidity columns to feats based on ICD codes, PER ECG.
+
+    flag = the earliest dated matching code falls on a calendar day strictly
+    before this ECG's calendar day.  RECORDED_DT is date-only, so the strict day
+    comparison excludes index-encounter codes (same rule as the HEEDB-EUH
+    extractor).  Undated codes cannot be placed and are ignored.
     feats must have 'BDSPPatientID' and 'ECGAcquisitionTime' columns.
+
+    FIXED 2026-11-18: the previous version filtered codes per ECG but then
+    collapsed to a patient-level set (`isin(pids)`), so every ECG of a patient
+    inherited codes recorded before that patient's LATEST ECG -- a temporal
+    look-ahead affecting 25 % of ECGs (mimic_iv/src/mace_prediction/
+    verify_heedb_flag_leakage.py).
     """
-    # Merge feats with ICD on patient, then filter temporally
-    feats_with_time = feats.copy()
-    feats_with_time["ECGAcquisitionTime_dt"] = pd.to_datetime(feats_with_time["ECGAcquisitionTime"], errors="coerce")
-    
-    # For each patient, we need ICD codes recorded before their ECG
-    # Use a merge + filter approach
-    merged = feats_with_time[["BDSPPatientID", "ECGAcquisitionTime_dt"]].merge(
-        icd, on="BDSPPatientID", how="left"
-    )
-    # Keep only ICD codes recorded before ECG (or with no date — keep those conservatively)
-    merged = merged[
-        merged["RECORDED_DT"].isna() | (merged["RECORDED_DT"] <= merged["ECGAcquisitionTime_dt"])
-    ]
+    ecg_day = pd.to_datetime(feats["ECGAcquisitionTime"], errors="coerce").dt.normalize()
+    dated = icd[icd["RECORDED_DT"].notna()]
+    # MGH codes are dotted ("427.31", "I25.2"): strip dots so 4-character patterns
+    # match, as the MIMIC-IV / HEEDB-EUH / UKHD extractors do (FIXED 2026-11-18).
+    code = dated["icd_code"].astype(str).str.replace(".", "", regex=False).str.upper().str.strip()
 
     for name in ICD9_PATTERNS:
-        pat9  = tuple(ICD9_PATTERNS[name])
-        pat10 = tuple(ICD10_PATTERNS[name])
-
-        icd9_match = merged[(merged["icd_version"] == "icd9") &
-                            (merged["icd_code"].astype(str).str.startswith(pat9))]
-        icd10_match = merged[(merged["icd_version"] == "icd10") &
-                             (merged["icd_code"].astype(str).str.startswith(pat10))]
-
-        pids = set(icd9_match["BDSPPatientID"]) | set(icd10_match["BDSPPatientID"])
-        feats[name] = feats["BDSPPatientID"].isin(pids).astype(int)
+        hit = (((dated["icd_version"] == "icd9") & code.str.startswith(tuple(ICD9_PATTERNS[name]))) |
+               ((dated["icd_version"] == "icd10") & code.str.startswith(tuple(ICD10_PATTERNS[name]))))
+        first = (dated.loc[hit].groupby("BDSPPatientID")["RECORDED_DT"].min()
+                 .dt.normalize())
+        first_day = feats["BDSPPatientID"].map(first)
+        feats[name] = (first_day.notna() & ecg_day.notna() &
+                       (first_day < ecg_day)).astype(int)
     return feats
 
 

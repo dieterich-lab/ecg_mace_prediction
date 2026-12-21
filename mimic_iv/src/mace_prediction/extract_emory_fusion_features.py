@@ -39,7 +39,7 @@ ICD9_PAT = {"heart_failure": ["428"], "ckd": ["585"], "diabetes": ["250"],
             "coronary_artery_disease": ["410", "411", "412", "413", "414"],
             "cancer": [str(i) for i in range(140, 210)]}
 ICD10_PAT = {"heart_failure": ["I50"], "ckd": ["N18"], "diabetes": ["E10", "E11", "E13"],
-             "hypertension": ["I10", "I11", "I12", "I13", "I15"], "prior_mi": ["I21", "I22", "I251"],
+             "hypertension": ["I10", "I11", "I12", "I13", "I15"], "prior_mi": ["I21", "I22", "I252"],
              "afib": ["I48"],
              "stroke": ["I60", "I61", "I62", "I63", "I64", "I65", "I66", "I67", "I68", "I69"],
              "hyperlipidemia": ["E78"],
@@ -90,12 +90,15 @@ def main() -> None:
     ap.add_argument("--meta_csv", type=Path,
                     default=ROOT / "data/emory_external_eval_raw/test_metadata.csv")
     ap.add_argument("--out_dir", type=Path, default=ROOT / "outputs/emory_fusion_features")
+    ap.add_argument("--ecg_root", type=Path, default=ECG_ROOT,
+                    help="where the I0006 tree is readable (e.g. a squashfuse mount of "
+                         "I0006.sqsh); record_stem paths still carry the original ECG_ROOT prefix")
     args = ap.parse_args()
 
     meta = pd.read_csv(args.meta_csv, usecols=["sample_id", "record_stem"])
     print(f"Emory eval ECGs: {len(meta):,}")
 
-    raw = pd.read_csv(RAW_META, low_memory=False,
+    raw = pd.read_csv(args.ecg_root / "metadata/metadata.csv", low_memory=False,
                       usecols=["FileName", "BDSPPatientID", "Sex",
                                "AgeAtAcquisition", "ECGAcquisitionTime"])
     raw["FileName"] = raw["FileName"].astype(str).str.strip()
@@ -118,9 +121,9 @@ def main() -> None:
     # earliest code date per (pid, flag)
     accum: dict = {}
     print("Scanning ICD-9 history ...", flush=True)
-    _scan_icd(ICD9, "DIAGNOSIS_ICD9_CD", ICD9_PAT, pid_set, accum)
+    _scan_icd(args.ecg_root / "ICD_codes/icd9_codes.csv", "DIAGNOSIS_ICD9_CD", ICD9_PAT, pid_set, accum)
     print("Scanning ICD-10 history ...", flush=True)
-    _scan_icd(ICD10, "DIAGNOSIS_ICD10_CD", ICD10_PAT, pid_set, accum)
+    _scan_icd(args.ecg_root / "ICD_codes/icd10_codes.csv", "DIAGNOSIS_ICD10_CD", ICD10_PAT, pid_set, accum)
     print(f"  (pid,flag) earliest entries: {len(accum):,}")
 
     out = meta[["sample_id", "anchor_age", "sex"]].copy()

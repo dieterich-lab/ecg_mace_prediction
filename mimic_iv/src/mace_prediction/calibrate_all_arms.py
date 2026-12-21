@@ -55,6 +55,8 @@ Outputs (--out_dir, default outputs/calibration_v2)
 """
 from __future__ import annotations
 
+import os
+
 import argparse
 import json
 import pickle
@@ -68,7 +70,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss
 
-ROOT = Path("/prj/acribis/ecg_mace_prediction")
+ROOT = Path(os.environ.get("MACE_ROOT", "/prj/acribis/ecg_mace_prediction"))  # MACE_ROOT: shadow tree (final_v2)
 sys.path.insert(0, str(ROOT / "mimic_iv/src/mace_prediction"))
 
 # Single source of truth for arm names, in a dependency-free module. The ECG-only
@@ -109,8 +111,13 @@ VARIANT_MODELS = {
 # MIMIC ECG-only is close to calibrated already (1.09x), but producing the map makes the
 # calibration table uniform instead of carrying a documented exception.
 ECG_VAL = {
+    # HEEDB val labels: `heedb_v5/data/heedb_fairseq_raw/` has been archived into
+    # archives/heedb_fairseq_raw5s.sqsh, so the standalone val_labels/y.npy is not
+    # on disk. Pass None and let the loader read `targets_val.npy` from the same
+    # hydra_validate call that produced outputs_val.npy — identical row order,
+    # exactly as done for MIMIC below.
     "heedb_ecg": (ROOT / "outputs/heedb_v5_rawnorm_internal/outputs_val.npy",
-                  ROOT / "heedb_v5/data/heedb_fairseq_raw/val_labels/y.npy"),
+                  None),
     "mimic_ecg": (ROOT / "outputs/mimic_gpu4_internal/outputs_val.npy",
                   None),   # MIMIC val labels come from the sqsh mount; see below
 }
@@ -237,6 +244,19 @@ def load_val_sources(side: str) -> dict:
         if vp.exists() and vl.exists():
             out[model_id] = (np.load(vp).ravel().astype(float),
                              np.load(vl).ravel().astype(int))
+    # Fusion arms: validation predictions do not ship with the models, so they are
+    # re-scored on the validation split by make_fusion_val_preds.py. Without this
+    # block every fusion arm was reported "RAW ONLY", i.e. the paper's primary
+    # model carried no calibration map at all.
+    for model_id in ("mimic_fusion784", "mimic_fusion777",
+                     "heedb_fusion784", "heedb_fusion777"):
+        if not model_id.startswith(side.lower()):
+            continue
+        f = ROOT / f"outputs/fusion_val/{model_id}.npz"
+        if f.exists():
+            z = np.load(f)
+            out[model_id] = (z["pred"].ravel().astype(float),
+                             z["label"].ravel().astype(int))
     # ECG-only head(s): fairseq logits -> probabilities, so the map is fit in the same
     # space as the test column (which is sigmoid(logits)).
     for model_id, (lp, yl) in ECG_VAL.items():
@@ -288,6 +308,11 @@ def verify_variant_pairing(df: pd.DataFrame, col: str, subdir: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out_dir", type=Path, default=ROOT / "outputs/calibration_v2")
+    ap.add_argument("--results_suffix", default="",
+                    help="suffix on the results dir, e.g. _rebuild. Default '' reads "
+                         "outputs/eval6full_{mimic,heedb}/, which still carries the "
+                         "superseded Heidelberg cohort (n=2,464) and pre-fix external "
+                         "columns. Use _rebuild for anything reported.")
     args = ap.parse_args()
     out = args.out_dir
     (out / "maps").mkdir(parents=True, exist_ok=True)
@@ -315,12 +340,12 @@ def main() -> None:
     print(f"  fitted {len(maps)} maps: {', '.join(sorted(maps))}")
 
     for side in ("MIMIC", "HEEDB"):
-        rdf = ROOT / f"outputs/eval6full_{side.lower()}/results_dfs.pkl"
+        rdf = ROOT / f"outputs/eval6full_{side.lower()}{args.results_suffix}/results_dfs.pkl"
         if not rdf.exists():
             print(f"skip {side}: no {rdf}")
             continue
         results = pd.read_pickle(rdf)
-        print(f"\n=== {side} side ===")
+        print(f"\n=== {side} side  ({rdf.parent.name}) ===")
 
         # ---- apply per cohort ----
         for cohort, df in results.items():

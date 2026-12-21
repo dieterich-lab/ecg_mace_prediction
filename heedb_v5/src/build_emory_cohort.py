@@ -10,7 +10,7 @@ MACE definition (identical to build_heedb_cohort.py)
   - Acute MI  : ICD-9 410.x  |  ICD-10 I21.x, I22.x
   - Stroke    : ICD-10 I60–I64  |  ICD-9 430, 431, 436, and 433/434 with
                 5th digit = 1
-  - Death     : DateOfDeath (Emory has no MA registry supplement)
+  - Death     : DateOfDeath (no additional state death-registry data for Emory)
 
 Exclusion rules
 ---------------
